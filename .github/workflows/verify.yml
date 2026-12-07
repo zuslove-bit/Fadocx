@@ -1,0 +1,39 @@
+# [작동원리] 브랜치에 푸시할 때마다 빠르게(APK 빌드 없이) 정적 분석과 단위/위젯 테스트를 돌려
+# 컴파일 오류와 회귀를 바로 확인한다. (APK 빌드는 build-apk.yml)
+name: Verify
+
+on:
+  push:
+    branches: ['feature/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter pub upgrade pdfrx pdfrx_engine pdfium_flutter
+      - name: Hive 어댑터 코드 생성
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      # 오류(error)가 있으면 실패한다. 경고/정보는 기존 코드 것이라 무시한다.
+      - name: 정적 분석
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: 테스트
+        run: flutter test
