@@ -1,18 +1,32 @@
+import 'package:fadocx/core/presentation/widgets/pinch_zoom_detector.dart';
+import 'package:fadocx/features/viewer/domain/entities/sheet_entity.dart';
+import 'package:fadocx/features/viewer/domain/sheet_layout.dart';
+import 'package:fadocx/l10n/app_localizations.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:fadocx/features/viewer/domain/entities/sheet_entity.dart';
-import 'package:fadocx/l10n/app_localizations.dart';
 
-/// Professional Spreadsheet Viewer — virtualized for 50k+ rows.
+typedef _ColumnWindow = ({int first, int last});
+
+/// Professional Spreadsheet Viewer — virtualized for 50k+ rows and many columns.
+///
+/// [작동원리]
+/// - 열 폭은 파일에 저장된 값을 쓰고(없으면 내용 길이로 추정), 병합 셀과 '글이 길면 오른쪽
+///   빈 칸으로 이어서 보여 주기'를 엑셀처럼 처리한다(sheet_layout.dart).
+/// - 행은 화면에 보이는 것만, 열도 화면에 보이는 범위(+여유)만 위젯으로 만든다.
+/// - 두 손가락 핀치로 확대/축소한다(글자 크기는 최소 [_minFontSize]로 읽을 수 있게 유지).
 class ProfessionalSheetViewer extends StatefulWidget {
   final SheetEntity sheet;
   final void Function(String?, String)? onSelectionChanged;
   final double initialZoom;
 
+  /// 핀치로 배율이 바뀌어 손가락을 뗐을 때 호출된다(부모가 배율 표시를 갱신).
+  final ValueChanged<double>? onZoomChanged;
+
   const ProfessionalSheetViewer({
     required this.sheet,
     this.onSelectionChanged,
     this.initialZoom = 1.0,
+    this.onZoomChanged,
     super.key,
   });
 
@@ -29,6 +43,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   bool _syncingV = false;
 
   double _zoom = 1.0;
+  final ValueNotifier<bool> _pinching = ValueNotifier<bool>(false);
 
   // Selection
   int? _selRow;
@@ -40,13 +55,28 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   late List<List<String>> _rows;
   late List<String> _headers;
 
-  // Per-column widths (resizable by user)
+  // 열 폭(확대 100% 기준, 0 = 숨김 열). 사용자가 끌어서 바꿀 수 있다.
   late List<double> _colWidths;
+  // 현재 배율을 곱한 열 폭과 누적 위치(길이 n+1).
+  List<double> _scaledWidths = const [];
+  List<double> _offsets = const [0.0];
+
+  // 가로 병합(행 -> 첫 열 -> 열 개수)과 행별 '넓게 그릴 셀' 캐시(배율과 무관).
+  late Map<int, Map<int, int>> _mergeSpans;
+  final Map<int, Map<int, int>> _spanCache = <int, Map<int, int>>{};
+
+  // 화면에 보이는 열 범위(가상화)
+  final ValueNotifier<_ColumnWindow> _window =
+      ValueNotifier<_ColumnWindow>((first: 0, last: 0));
+  double _viewportWidth = 0;
 
   static const _baseCellH = 40.0;
-  static const _baseCellW = 96.0;
   static const _baseRowHdrW = 52.0;
   static const _baseColHdrH = 40.0;
+  static const _baseFontSize = 12.0;
+  static const _minFontSize = 8.0;
+  static const _minZoom = 0.3;
+  static const _maxZoom = 3.0;
 
   // Drag state for column resize
   int? _resizingCol;
@@ -59,10 +89,11 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     _hController = ScrollController();
     _vDataController = ScrollController();
     _vRowController = ScrollController();
-    _zoom = widget.initialZoom;
+    _zoom = widget.initialZoom.clamp(_minZoom, _maxZoom).toDouble();
 
     _vRowController.addListener(_syncRowToData);
     _vDataController.addListener(_syncDataToRow);
+    _hController.addListener(_updateWindow);
     _prepareData();
   }
 
@@ -70,22 +101,68 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   void didUpdateWidget(covariant ProfessionalSheetViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialZoom != widget.initialZoom) {
-      setState(() => _zoom = widget.initialZoom);
+      final next = widget.initialZoom.clamp(_minZoom, _maxZoom).toDouble();
+      if ((next - _zoom).abs() > 0.001) {
+        setState(() {
+          _zoom = next;
+          _recomputeLayout();
+        });
+      }
     }
   }
 
   void _prepareData() {
-    _headers = _colLabels(widget.sheet.colCount);
-    _colWidths = List.filled(widget.sheet.colCount, _baseCellW);
+    final colCount = widget.sheet.colCount;
+    _headers = _colLabels(colCount);
     _rows = widget.sheet.rows.map((row) {
       final r = List<String>.from(row);
-      if (r.length < widget.sheet.colCount) {
-        r.addAll(List.filled(widget.sheet.colCount - r.length, ''));
+      if (r.length < colCount) {
+        r.addAll(List.filled(colCount - r.length, ''));
       } else {
-        r.length = widget.sheet.colCount;
+        r.length = colCount;
       }
       return r;
     }).toList();
+    _colWidths = resolveColumnWidths(
+      rows: _rows,
+      colCount: colCount,
+      fileWidths: widget.sheet.colWidths,
+      fontSize: _baseFontSize,
+    );
+    _mergeSpans = horizontalMergeSpans(widget.sheet.merges);
+    _spanCache.clear();
+    _recomputeLayout();
+  }
+
+  /// 배율이나 열 폭이 바뀔 때 폭 목록과 누적 위치를 다시 계산한다.
+  void _recomputeLayout() {
+    _scaledWidths =
+        List<double>.generate(_colWidths.length, (i) => _colWidths[i] * _zoom);
+    _offsets = prefixOffsets(_scaledWidths);
+    _updateWindow();
+  }
+
+  /// 가로 스크롤 위치와 화면 폭으로 '지금 그릴 열 범위'를 구한다.
+  void _updateWindow() {
+    final x = _hController.hasClients ? _hController.offset : 0.0;
+    final width = _viewportWidth > 0 ? _viewportWidth : 600.0;
+    final next = visibleColumnRange(_offsets, x, width);
+    if (_window.value != next) {
+      _window.value = next;
+    }
+  }
+
+  Map<int, int> _spansFor(int ri) {
+    if (_spanCache.length > 4000) _spanCache.clear();
+    return _spanCache.putIfAbsent(
+      ri,
+      () => rowSpans(
+        _rows[ri],
+        _colWidths,
+        fontSize: _baseFontSize,
+        mergeSpans: _mergeSpans[ri],
+      ),
+    );
   }
 
   List<String> _colLabels(int count) {
@@ -116,16 +193,47 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     _syncingV = false;
   }
 
-  double _colW(int ci) => _colWidths[ci] * _zoom;
   double get _cellH => _baseCellH * _zoom;
   double get _rowHdrW => _baseRowHdrW * _zoom;
   double get _colHdrH => _baseColHdrH * _zoom;
-  double get _totalW =>
-      List.generate(_headers.length, _colW).fold(0.0, (a, b) => a + b);
+  double get _totalW => _offsets.isEmpty ? 0.0 : _offsets.last;
+
+  /// 글자 크기: 배율을 따라가되 너무 작아져 읽을 수 없게 되지는 않는다.
+  double get _fontSize =>
+      (_baseFontSize * _zoom).clamp(_minFontSize, 40.0).toDouble();
+  double get _headerFontSize =>
+      (11.0 * _zoom).clamp(_minFontSize, 32.0).toDouble();
 
   String _formatNumber(BuildContext context, int value) {
     final locale = Localizations.localeOf(context);
     return NumberFormat.decimalPattern(locale.toLanguageTag()).format(value);
+  }
+
+  // ── Pinch zoom ─────────────────────────────────────────
+  /// 핀치로 배율을 바꾼다. 보던 위치가 크게 밀리지 않게 스크롤 위치도 같은 비율로 옮긴다.
+  void _applyZoom(double zoom) {
+    final next = zoom.clamp(_minZoom, _maxZoom).toDouble();
+    if ((next - _zoom).abs() < 0.001) return;
+    final ratio = next / _zoom;
+    final hOff = _hController.hasClients ? _hController.offset : 0.0;
+    final vOff = _vDataController.hasClients ? _vDataController.offset : 0.0;
+    setState(() {
+      _zoom = next;
+      _recomputeLayout();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_hController.hasClients) {
+        _hController.jumpTo((hOff * ratio)
+            .clamp(0.0, _hController.position.maxScrollExtent)
+            .toDouble());
+      }
+      if (_vDataController.hasClients) {
+        _vDataController.jumpTo((vOff * ratio)
+            .clamp(0.0, _vDataController.position.maxScrollExtent)
+            .toDouble());
+      }
+    });
   }
 
   // ── Selection ──────────────────────────────────────────
@@ -214,7 +322,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOut);
     }
-    final targetX = col * _colW(col);
+    final targetX = _offsets[col];
     if (_hController.hasClients) {
       _hController.animateTo(
           targetX.clamp(0.0, _hController.position.maxScrollExtent),
@@ -281,8 +389,12 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     if (_resizingCol == null) return;
     final dx = (globalX - _resizeStartX) / _zoom;
     final newW =
-        (_resizeStartW + dx).clamp(40.0, 800.0); // Max 800 for wide cols
-    setState(() => _colWidths[_resizingCol!] = newW);
+        (_resizeStartW + dx).clamp(40.0, 800.0).toDouble(); // Max 800 for wide cols
+    setState(() {
+      _colWidths[_resizingCol!] = newW;
+      _spanCache.clear();
+      _recomputeLayout();
+    });
   }
 
   void _onColResizeEnd() {
@@ -293,9 +405,12 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   void dispose() {
     _vRowController.removeListener(_syncRowToData);
     _vDataController.removeListener(_syncDataToRow);
+    _hController.removeListener(_updateWindow);
     _hController.dispose();
     _vDataController.dispose();
     _vRowController.dispose();
+    _window.dispose();
+    _pinching.dispose();
     super.dispose();
   }
 
@@ -312,99 +427,117 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     final rhw = _rowHdrW;
     final chh = _colHdrH;
     final totalW = _totalW;
-
-    // Font size scales with zoom
-    final fontSize = (12.0 * _zoom).clamp(4.0, 24.0); // Min 4px at 10% zoom
-    final hdrFontSize = (11.0 * _zoom).clamp(4.0, 20.0);
+    final fontSize = _fontSize;
+    final hdrFontSize = _headerFontSize;
+    final physics = PinchLockScrollPhysics(_pinching);
 
     return Column(
       children: [
         Expanded(
-          child: GestureDetector(
-            // Global drag handler when resizing
-            onHorizontalDragUpdate: _resizingCol != null
-                ? (d) => _onColResizeUpdate(d.globalPosition.dx)
-                : null,
-            onHorizontalDragEnd:
-                _resizingCol != null ? (_) => _onColResizeEnd() : null,
-            onTap: _clearSelection,
-            behavior: HitTestBehavior.translucent,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Column(
-                  children: [
-                    _cornerCell(rhw, chh, colors, hdrFontSize),
-                    Expanded(
-                      child: SizedBox(
-                        width: rhw,
-                        child: ListView.builder(
-                          controller: _vRowController,
-                          physics: const ClampingScrollPhysics(),
-                          itemExtent: ch,
-                          itemCount: _rows.length,
-                          cacheExtent: 800,
-                          padding: EdgeInsets.zero,
-                          itemBuilder: (ctx, i) => _RowHdrCell(
-                            label: _formatNumber(ctx, i + 1),
-                            h: ch,
-                            colors: colors,
-                            sel: _selRow == i || _selectAll,
-                            fontSize: hdrFontSize,
-                            onTap: () => _toggleRow(i),
+          child: PinchZoomDetector(
+            zoom: _zoom,
+            minZoom: _minZoom,
+            maxZoom: _maxZoom,
+            pinching: _pinching,
+            onZoomChanged: _applyZoom,
+            onZoomEnd: () => widget.onZoomChanged?.call(_zoom),
+            child: GestureDetector(
+              // Global drag handler when resizing
+              onHorizontalDragUpdate: _resizingCol != null
+                  ? (d) => _onColResizeUpdate(d.globalPosition.dx)
+                  : null,
+              onHorizontalDragEnd:
+                  _resizingCol != null ? (_) => _onColResizeEnd() : null,
+              onTap: _clearSelection,
+              behavior: HitTestBehavior.translucent,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Column(
+                    children: [
+                      _cornerCell(rhw, chh, colors, hdrFontSize),
+                      Expanded(
+                        child: SizedBox(
+                          width: rhw,
+                          child: ListView.builder(
+                            controller: _vRowController,
+                            physics: physics,
+                            itemExtent: ch,
+                            itemCount: _rows.length,
+                            cacheExtent: 800,
+                            padding: EdgeInsets.zero,
+                            itemBuilder: (ctx, i) => _RowHdrCell(
+                              label: _formatNumber(ctx, i + 1),
+                              h: ch,
+                              colors: colors,
+                              sel: _selRow == i || _selectAll,
+                              fontSize: hdrFontSize,
+                              onTap: () => _toggleRow(i),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (ctx, constraints) {
-                      final availableHeight = constraints.maxHeight;
-                      final dataHeight = availableHeight - chh;
-                      return SingleChildScrollView(
-                        controller: _hController,
-                        scrollDirection: Axis.horizontal,
-                        physics: const ClampingScrollPhysics(),
-                        child: SizedBox(
-                          width: totalW,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _colHeadersRow(colors, chh, hdrFontSize),
-                              SizedBox(
-                                height: dataHeight,
-                                child: ListView.builder(
-                                  controller: _vDataController,
-                                  physics: const ClampingScrollPhysics(),
-                                  itemExtent: ch,
-                                  itemCount: _rows.length,
-                                  cacheExtent: 800,
-                                  padding: EdgeInsets.zero,
-                                  itemBuilder: (ctx, ri) => _DataRow(
-                                    row: _rows[ri],
-                                    ri: ri,
-                                    colWidths:
-                                        List.generate(_headers.length, _colW),
-                                    ch: ch,
-                                    colors: colors,
-                                    odd: ri.isOdd,
-                                    isHighlighted: _isHighlighted,
-                                    isCellSelected: _isCellSelected,
-                                    onCellTap: _toggleCell,
-                                    fontSize: fontSize,
+                    ],
+                  ),
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (ctx, constraints) {
+                        if ((constraints.maxWidth - _viewportWidth).abs() > 1) {
+                          _viewportWidth = constraints.maxWidth;
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted) _updateWindow();
+                          });
+                        }
+                        final availableHeight = constraints.maxHeight;
+                        final dataHeight = availableHeight - chh;
+                        return SingleChildScrollView(
+                          controller: _hController,
+                          scrollDirection: Axis.horizontal,
+                          physics: physics,
+                          child: SizedBox(
+                            width: totalW,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _colHeadersRow(colors, chh, hdrFontSize),
+                                SizedBox(
+                                  height: dataHeight < 0 ? 0 : dataHeight,
+                                  child: ValueListenableBuilder<_ColumnWindow>(
+                                    valueListenable: _window,
+                                    builder: (ctx, win, _) => ListView.builder(
+                                      controller: _vDataController,
+                                      physics: physics,
+                                      itemExtent: ch,
+                                      itemCount: _rows.length,
+                                      cacheExtent: 800,
+                                      padding: EdgeInsets.zero,
+                                      itemBuilder: (ctx, ri) => _DataRow(
+                                        row: _rows[ri],
+                                        ri: ri,
+                                        widths: _scaledWidths,
+                                        offsets: _offsets,
+                                        window: win,
+                                        spans: _spansFor(ri),
+                                        ch: ch,
+                                        colors: colors,
+                                        odd: ri.isOdd,
+                                        isHighlighted: _isHighlighted,
+                                        isCellSelected: _isCellSelected,
+                                        onCellTap: _toggleCell,
+                                        fontSize: fontSize,
+                                      ),
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -434,12 +567,20 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
         ),
       );
 
-  Widget _colHeadersRow(_ThemeColors c, double ch, double fontSize) => SizedBox(
-        height: ch,
-        child: Row(
-          children: List.generate(_headers.length, (i) {
-            final cw = _colW(i);
-            return _ColHdrCell(
+  /// 열 머리글 줄: 보이는 열 범위만 만든다.
+  Widget _colHeadersRow(_ThemeColors c, double ch, double fontSize) =>
+      ValueListenableBuilder<_ColumnWindow>(
+        valueListenable: _window,
+        builder: (context, win, _) {
+          final children = <Widget>[];
+          if (win.first > 0 && win.first < _offsets.length) {
+            children.add(SizedBox(width: _offsets[win.first], height: ch));
+          }
+          final last = win.last > _headers.length ? _headers.length : win.last;
+          for (var i = win.first; i < last; i++) {
+            final cw = _scaledWidths[i];
+            if (cw <= 0.5) continue; // 숨김 열
+            children.add(_ColHdrCell(
               label: _headers[i],
               w: cw,
               h: ch,
@@ -451,9 +592,10 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
               onResizeUpdate: _resizingCol == i ? _onColResizeUpdate : null,
               onResizeEnd: _resizingCol == i ? _onColResizeEnd : null,
               isResizing: _resizingCol == i,
-            );
-          }),
-        ),
+            ));
+          }
+          return SizedBox(height: ch, child: Row(children: children));
+        },
       );
 }
 
@@ -605,10 +747,15 @@ class _ColHdrCellState extends State<_ColHdrCell> {
 }
 
 // ── Data row ─────────────────────────────────────────────
+/// 한 행. 화면에 보이는 열 범위([window])만 위젯으로 만든다.
+/// [spans]에 있는 셀은 여러 열 폭으로 넓게 그리고(병합/글 넘침), 덮인 열은 그리지 않는다.
 class _DataRow extends StatelessWidget {
   final List<String> row;
   final int ri;
-  final List<double> colWidths;
+  final List<double> widths;
+  final List<double> offsets;
+  final _ColumnWindow window;
+  final Map<int, int> spans;
   final double ch;
   final _ThemeColors colors;
   final bool odd;
@@ -620,7 +767,10 @@ class _DataRow extends StatelessWidget {
   const _DataRow({
     required this.row,
     required this.ri,
-    required this.colWidths,
+    required this.widths,
+    required this.offsets,
+    required this.window,
+    required this.spans,
     required this.ch,
     required this.colors,
     required this.odd,
@@ -631,59 +781,82 @@ class _DataRow extends StatelessWidget {
   });
 
   @override
-  Widget build(_) => Row(
-        children: List.generate(row.length, (ci) {
-          final highlighted = isHighlighted(ri, ci);
-          final cellSel = isCellSelected(ri, ci);
+  Widget build(BuildContext context) {
+    final n = widths.length;
+    final children = <Widget>[];
+    var started = false;
+    var ci = 0;
+    while (ci < n) {
+      final span = spans[ci] ?? 1;
+      final end = ci + span > n ? n : ci + span;
+      if (end <= window.first) {
+        ci = end; // 화면 왼쪽 밖
+        continue;
+      }
+      if (ci >= window.last) break; // 화면 오른쪽 밖
+      if (!started) {
+        started = true;
+        if (offsets[ci] > 0) {
+          children.add(SizedBox(width: offsets[ci], height: ch));
+        }
+      }
+      final w = offsets[end] - offsets[ci];
+      if (w > 0.5) children.add(_cell(ci, w));
+      ci = end;
+    }
+    return Row(children: children);
+  }
 
-          return GestureDetector(
-            onTap: () => onCellTap(ri, ci),
-            child: Container(
-              width: colWidths[ci],
-              height: ch,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              alignment: Alignment.centerLeft,
-              decoration: BoxDecoration(
-                color: cellSel
-                    ? colors.selCellBg
-                    : highlighted
-                        ? colors.selRowBg
-                        : (odd ? colors.oddRow : colors.evenRow),
-                border: Border(
-                  right: BorderSide(color: colors.border, width: 0.5),
-                  bottom: BorderSide(color: colors.border, width: 0.5),
+  Widget _cell(int ci, double width) {
+    final highlighted = isHighlighted(ri, ci);
+    final cellSel = isCellSelected(ri, ci);
+    final text = ci < row.length ? row[ci] : '';
+
+    return GestureDetector(
+      onTap: () => onCellTap(ri, ci),
+      child: Container(
+        width: width,
+        height: ch,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        alignment: Alignment.centerLeft,
+        decoration: BoxDecoration(
+          color: cellSel
+              ? colors.selCellBg
+              : highlighted
+                  ? colors.selRowBg
+                  : (odd ? colors.oddRow : colors.evenRow),
+          border: Border(
+            right: BorderSide(color: colors.border, width: 0.5),
+            bottom: BorderSide(color: colors.border, width: 0.5),
+          ),
+        ),
+        child: cellSel
+            ? Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: colors.selCellFg, width: 1.5),
                 ),
-              ),
-              child: cellSel
-                  ? Container(
-                      decoration: BoxDecoration(
-                        border: Border.all(color: colors.selCellFg, width: 1.5),
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 2),
-                      child: Text(row[ci],
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: colors.selCellFg,
-                            fontSize: fontSize,
-                            fontWeight: FontWeight.w600,
-                          )),
-                    )
-                  : Text(row[ci],
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: highlighted
-                            ? colors.highlightText
-                            : colors.primaryText,
-                        fontSize: fontSize,
-                        fontWeight:
-                            highlighted ? FontWeight.w600 : FontWeight.normal,
-                      )),
-            ),
-          );
-        }),
-      );
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: Text(text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: colors.selCellFg,
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w600,
+                    )),
+              )
+            : Text(text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color:
+                      highlighted ? colors.highlightText : colors.primaryText,
+                  fontSize: fontSize,
+                  fontWeight: highlighted ? FontWeight.w600 : FontWeight.normal,
+                )),
+      ),
+    );
+  }
 }
 
 // ── Grayscale theme colors (no blue) ─────────────────────

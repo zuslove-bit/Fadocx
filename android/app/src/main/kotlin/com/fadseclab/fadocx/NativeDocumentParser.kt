@@ -3,8 +3,11 @@ package com.fadseclab.fadocx
 import android.app.Activity
 import android.util.Log
 import io.flutter.plugin.common.MethodChannel
+import org.apache.poi.ss.usermodel.Cell
 import org.apache.poi.ss.usermodel.DataFormatter
 import org.apache.poi.ss.usermodel.CellType
+import org.apache.poi.ss.usermodel.FormulaEvaluator
+import org.apache.poi.ss.usermodel.Sheet
 import org.apache.poi.ss.usermodel.WorkbookFactory
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.hwpf.HWPFDocument
@@ -94,6 +97,98 @@ class NativeDocumentParser(private val TAG: String) {
         }
     }
 
+    // 한 시트에서 읽을 최대 행 수(메모리 보호). 서식만 있는 빈 행이 엑셀 끝(104만 행)까지
+    // 이어진 파일에서 수십만 개의 빈 목록을 만드는 것을 막는다.
+    private val maxSheetRows = 300_000
+    // 병합 셀 정보 개수 상한(비정상 파일 방어)
+    private val maxMergedRegions = 20_000
+
+    private fun cellText(cell: Cell, formatter: DataFormatter, evaluator: FormulaEvaluator): String {
+        return try {
+            formatter.formatCellValue(cell, evaluator)
+        } catch (e: Exception) {
+            // 수식 계산에 실패하면(지원하지 않는 함수 등) 저장된 값을 그대로 보여 준다.
+            try {
+                formatter.formatCellValue(cell)
+            } catch (e2: Exception) {
+                ""
+            }
+        }
+    }
+
+    // [작동원리] 시트 하나를 앱이 쓰는 형태로 읽는다(XLSX/XLS 공통).
+    // - 행은 0행부터 마지막 행(lastRowNum)까지 '번호 그대로' 읽는다. 예전에는
+    //   physicalNumberOfRows(비어 있지 않은 행의 개수)까지만 돌고 빈 행은 건너뛰어,
+    //   빈 행이 섞인 시트는 아래쪽 행이 빠지고 행 번호가 엑셀과 어긋났다.
+    // - 빈 행은 빈 목록으로 남겨 엑셀의 행 번호를 유지하고, 끝쪽의 빈 행은 잘라낸다.
+    // - 열 폭(colWidths: 화면 기준 px, 숨김=0, 알 수 없음=-1)과 병합 셀(merges:
+    //   [첫 행, 첫 열, 끝 행, 끝 열])을 함께 돌려줘 화면이 파일과 비슷하게 보이게 한다.
+    private fun readSheet(
+        sheet: Sheet,
+        sheetIndex: Int,
+        formatter: DataFormatter,
+        evaluator: FormulaEvaluator,
+        rowLimit: Int,
+        colLimit: Int
+    ): Map<String, Any> {
+        val rows = ArrayList<List<String>>()
+        val lastRowIndex = if (sheet.physicalNumberOfRows == 0) {
+            -1
+        } else {
+            minOf(sheet.lastRowNum, rowLimit - 1, maxSheetRows - 1)
+        }
+        for (rowIndex in 0..lastRowIndex) {
+            val row = sheet.getRow(rowIndex)
+            if (row == null) {
+                rows.add(emptyList())
+                continue
+            }
+            val cellCount = minOf(row.lastCellNum.toInt().coerceAtLeast(0), colLimit)
+            val cells = ArrayList<String>(cellCount)
+            for (cellIndex in 0 until cellCount) {
+                val cell = row.getCell(cellIndex)
+                cells.add(if (cell == null) "" else cellText(cell, formatter, evaluator))
+            }
+            rows.add(cells)
+        }
+        while (rows.isNotEmpty() && rows[rows.size - 1].all { it.isEmpty() }) {
+            rows.removeAt(rows.size - 1)
+        }
+
+        val colCount = rows.maxOfOrNull { it.size } ?: 0
+        val colWidths = ArrayList<Double>(colCount)
+        for (c in 0 until colCount) {
+            val w = try {
+                if (sheet.isColumnHidden(c)) 0.0 else sheet.getColumnWidth(c) / 256.0 * 7.0 + 5.0
+            } catch (e: Exception) {
+                -1.0
+            }
+            colWidths.add(w)
+        }
+
+        val merges = ArrayList<List<Int>>()
+        try {
+            val regionCount = minOf(sheet.numMergedRegions, maxMergedRegions)
+            for (i in 0 until regionCount) {
+                val r = sheet.getMergedRegion(i)
+                if (r.firstRow < rows.size && r.firstColumn < colCount) {
+                    merges.add(listOf(r.firstRow, r.firstColumn, r.lastRow, r.lastColumn))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "merged regions skipped for sheet $sheetIndex", e)
+        }
+
+        return mapOf(
+            "name" to (sheet.sheetName ?: "Sheet $sheetIndex"),
+            "rows" to rows,
+            "rowCount" to rows.size,
+            "colCount" to colCount,
+            "colWidths" to colWidths,
+            "merges" to merges
+        )
+    }
+
     private fun parseXLSX(filePath: String, maxRows: Int?, maxCols: Int?, maxSheets: Int?): Map<String, Any> {
         logStep("parseXLSX:start")
         probeClass("org.apache.poi.ss.usermodel.WorkbookFactory")
@@ -112,30 +207,7 @@ class NativeDocumentParser(private val TAG: String) {
 
         try {
             for (sheetIndex in 0 until sheetLimit) {
-                val sheet = workbook.getSheetAt(sheetIndex)
-                val rows = mutableListOf<List<String>>()
-
-                for (rowIndex in 0 until sheet.physicalNumberOfRows) {
-                    if (rows.size >= rowLimit) break
-
-                    val row = sheet.getRow(rowIndex) ?: continue
-                    val cells = mutableListOf<String>()
-                    val cellCount = minOf(row.lastCellNum.toInt().coerceAtLeast(0), colLimit)
-
-                    for (cellIndex in 0 until cellCount) {
-                        val cell = row.getCell(cellIndex)
-                        val cellValue = if (cell == null) "" else formatter.formatCellValue(cell, evaluator)
-                        cells.add(cellValue)
-                    }
-                    if (cells.isNotEmpty()) rows.add(cells)
-                }
-
-                sheets.add(mapOf(
-                    "name" to (sheet.sheetName ?: "Sheet $sheetIndex"),
-                    "rows" to rows,
-                    "rowCount" to rows.size,
-                    "colCount" to (rows.firstOrNull()?.size ?: 0)
-                ))
+                sheets.add(readSheet(workbook.getSheetAt(sheetIndex), sheetIndex, formatter, evaluator, rowLimit, colLimit))
             }
         } finally {
             workbook.close()
@@ -167,30 +239,7 @@ class NativeDocumentParser(private val TAG: String) {
 
         try {
             for (sheetIndex in 0 until sheetLimit) {
-                val sheet = workbook.getSheetAt(sheetIndex)
-                val rows = mutableListOf<List<String>>()
-
-                for (rowIndex in 0 until sheet.physicalNumberOfRows) {
-                    if (rows.size >= rowLimit) break
-
-                    val row = sheet.getRow(rowIndex) ?: continue
-                    val cells = mutableListOf<String>()
-                    val cellCount = minOf(row.lastCellNum.toInt().coerceAtLeast(0), colLimit)
-
-                    for (cellIndex in 0 until cellCount) {
-                        val cell = row.getCell(cellIndex)
-                        val cellValue = if (cell == null) "" else formatter.formatCellValue(cell, evaluator)
-                        cells.add(cellValue)
-                    }
-                    if (cells.isNotEmpty()) rows.add(cells)
-                }
-
-                sheets.add(mapOf(
-                    "name" to (sheet.sheetName ?: "Sheet $sheetIndex"),
-                    "rows" to rows,
-                    "rowCount" to rows.size,
-                    "colCount" to (rows.firstOrNull()?.size ?: 0)
-                ))
+                sheets.add(readSheet(workbook.getSheetAt(sheetIndex), sheetIndex, formatter, evaluator, rowLimit, colLimit))
             }
         } finally {
             workbook.close()

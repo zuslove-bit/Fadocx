@@ -10,6 +10,10 @@ import '../services/word_document_parser_service.dart';
 
 final log = Logger();
 
+/// [작동원리] 파싱 결과 캐시의 버전. 파서가 바뀌어 예전 결과를 쓰면 안 될 때 올린다.
+/// 2: 엑셀 빈 행/행 번호 수정, 열 폭·병합 셀 추가.
+const int kParsingCacheVersion = 2;
+
 /// Production implementation of DocumentParsingRepository
 ///
 /// Orchestrates:
@@ -381,6 +385,13 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
     try {
       final cachedResult = await _cache.getCachedParsing(filePath);
       if (cachedResult != null) {
+        // [작동원리] 파서가 고쳐지면(행 누락 수정, 열 폭/병합 추가) 예전 버전으로 저장된
+        // 결과를 쓰지 않고 다시 파싱한다.
+        final cachedVersion = cachedResult['cacheVersion'];
+        if (cachedVersion is! int || cachedVersion < kParsingCacheVersion) {
+          log.i('Parsing cache is outdated ($cachedVersion < $kParsingCacheVersion): $filePath');
+          return null;
+        }
         return ParsedDocumentEntity(
           format: cachedResult['format'] ?? 'UNKNOWN',
           sheets: _buildSheetEntities(cachedResult['sheets'] ?? []),
@@ -423,6 +434,8 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
                   'rows': s.rows,
                   'rowCount': s.rowCount,
                   'colCount': s.colCount,
+                  'colWidths': s.colWidths,
+                  'merges': s.merges,
                 })
             .toList(),
         'slides': document.slides
@@ -439,6 +452,7 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
         'fidelityLevel': document.fidelityLevel.name,
         'wordCount': document.wordCount,
         'lineCount': document.lineCount,
+        'cacheVersion': kParsingCacheVersion,
       };
 
       await _cache.cacheParsing(filePath, data);
@@ -562,8 +576,26 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
         rows: normalizedRows,
         rowCount: normalizedRows.length,
         colCount: maxColCount,
+        colWidths: _toDoubleList(sheet['colWidths']),
+        merges: _toMergeList(sheet['merges']),
       );
     }).toList();
+  }
+
+  List<double> _toDoubleList(Object? raw) {
+    if (raw is! List) return const [];
+    return raw.map((e) => e is num ? e.toDouble() : -1.0).toList();
+  }
+
+  List<List<int>> _toMergeList(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <List<int>>[];
+    for (final item in raw) {
+      if (item is List && item.length >= 4 && item.every((e) => e is num)) {
+        out.add(item.map((e) => (e as num).toInt()).toList());
+      }
+    }
+    return out;
   }
 
   /// Convert Map with dynamic keys to typed Map with String keys

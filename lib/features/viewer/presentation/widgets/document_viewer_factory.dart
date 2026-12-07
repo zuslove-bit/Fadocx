@@ -23,11 +23,12 @@ class DocumentViewerFactory {
     void Function(String? cellRef, String value)? onSheetSelectionChanged,
     Key? sheetViewerKey,
     double sheetZoom = 1.0,
+    ValueChanged<double>? onSheetZoomChanged,
   }) {
     return switch (document.format.toUpperCase()) {
       'XLSX' || 'XLS' || 'CSV' || 'ODS' => _buildSpreadsheetViewer(
           document, onSheetSelectionChanged, sheetViewerKey,
-          zoom: sheetZoom),
+          zoom: sheetZoom, onZoomChanged: onSheetZoomChanged),
       'PDF' => _buildPdfViewer(filePath, fileName, invertColors, textMode,
           onInvertToggle, onTextModeToggle, onTap, onPageChanged),
       'PNG' ||
@@ -47,7 +48,7 @@ class DocumentViewerFactory {
 
   static Widget _buildSpreadsheetViewer(ParsedDocumentEntity document,
       void Function(String?, String)? onSelectionChanged, Key? sheetViewerKey,
-      {double zoom = 1.0}) {
+      {double zoom = 1.0, ValueChanged<double>? onZoomChanged}) {
     if (document.sheets.isEmpty) {
       return Center(
         child: Builder(
@@ -64,6 +65,7 @@ class DocumentViewerFactory {
               onSelectionChanged,
               sheetViewerKey,
               zoom: zoom,
+              onZoomChanged: onZoomChanged,
             )
           : DefaultTabController(
               length: document.sheetCount,
@@ -83,6 +85,7 @@ class DocumentViewerFactory {
                                 onSelectionChanged,
                                 sheetViewerKey,
                                 zoom: zoom,
+                                onZoomChanged: onZoomChanged,
                               ))
                           .toList(),
                     ),
@@ -95,7 +98,7 @@ class DocumentViewerFactory {
 
   static Widget _buildSheetTable(SheetEntity sheet,
       void Function(String?, String)? onSelectionChanged, Key? sheetViewerKey,
-      {double zoom = 1.0}) {
+      {double zoom = 1.0, ValueChanged<double>? onZoomChanged}) {
     if (sheet.rows.isEmpty) {
       return Center(
         child: Builder(
@@ -109,6 +112,7 @@ class DocumentViewerFactory {
       sheet: sheet,
       onSelectionChanged: onSelectionChanged,
       initialZoom: zoom,
+      onZoomChanged: onZoomChanged,
     );
   }
 

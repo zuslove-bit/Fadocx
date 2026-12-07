@@ -534,60 +534,49 @@ class _ModernPdfViewerState extends State<ModernPdfViewer>
     );
   }
 
-  /// Load page text on-demand with robust fallback strategy
+  /// [작동원리] 단어/줄 수 통계를 위해 모든 페이지의 텍스트를 읽는다.
+  /// 예전에는 페이지마다 600x847 비트맵으로 렌더링한 뒤(+50ms 대기) 텍스트를 읽어
+  /// CPU 사용과 발열이 컸다. 텍스트 추출(loadText)은 렌더링 없이 동작하므로
+  /// (검색·텍스트 보기도 이미 렌더링 없이 쓴다) 렌더링을 없앴고, 화면 갱신도
+  /// 페이지마다가 아니라 [_textBatchSize]쪽씩 모아서 한 번만 한다.
+  static const int _textBatchSize = 8;
+
   Future<void> _extractAllPageTextsComprehensive() async {
     if (_document == null) return;
 
     try {
-      log.i(
-          '🔄 Starting comprehensive text extraction for all $_totalPages pages...');
+      log.i('텍스트 통계 추출 시작: $_totalPages쪽 (렌더링 없음)');
+      final batch = <int, String>{};
 
-      // Extract text from all pages systematically with PdfViewer rendering
       for (int pageIndex = 0; pageIndex < _totalPages; pageIndex++) {
         if (!mounted) break;
 
-        try {
-          log.d('📄 Extracting page ${pageIndex + 1}/$_totalPages...');
-          final page = _document!.pages[pageIndex];
-
-          // Render page at screen resolution using PdfViewer's logic
-          // This initializes the page engine properly
-          await page.render(
-            width: 600,
-            height: 847,
-          );
-
-          // Small delay to allow page initialization
-          await Future.delayed(const Duration(milliseconds: 50));
-
-          // Now extract text - page should be properly initialized
-          final pageText = await page.loadText();
-
-          if (pageText != null) {
-            final fullText = ((pageText as dynamic).fullText ?? '') as String;
-            final trimmedText = fullText.trim();
-            if (mounted) {
-              setState(() => _pageTexts[pageIndex] = trimmedText);
-            }
-            log.d(
-                '✅ Page ${pageIndex + 1}: Extracted ${trimmedText.length} chars');
-          } else {
-            // Page has no text content - cache as empty
-            if (mounted) {
-              setState(() => _pageTexts[pageIndex] = '');
-            }
-            log.w('⚠️ Page ${pageIndex + 1}: No text content (scanned image?)');
+        // 이미 화면 이동/검색으로 읽은 페이지는 다시 읽지 않는다.
+        if (!_pageTexts.containsKey(pageIndex)) {
+          try {
+            final pageText = await _document!.pages[pageIndex].loadText();
+            final fullText = pageText == null
+                ? ''
+                : (((pageText as dynamic).fullText ?? '') as String);
+            batch[pageIndex] = fullText.trim();
+          } catch (e) {
+            log.w('텍스트 추출 실패 ${pageIndex + 1}쪽: $e');
+            batch[pageIndex] = '';
           }
-        } catch (e) {
-          log.e('❌ Page ${pageIndex + 1} extraction error: $e');
+        }
+
+        final lastPage = pageIndex == _totalPages - 1;
+        if (batch.length >= _textBatchSize || (lastPage && batch.isNotEmpty)) {
           if (mounted) {
-            setState(() => _pageTexts[pageIndex] = '');
+            setState(() => _pageTexts.addAll(batch));
           }
+          batch.clear();
+          // 한 묶음마다 화면이 그려질 틈을 준다.
+          await Future<void>.delayed(Duration.zero);
         }
       }
 
-      log.i(
-          '✅ Text extraction complete: ${_pageTexts.length}/$_totalPages pages');
+      log.i('텍스트 통계 추출 완료: ${_pageTexts.length}/$_totalPages쪽');
       final extractedPages = _pageTexts.values.where((text) => text.isNotEmpty);
       final combinedText = extractedPages.join('\n');
       final wordCount = RegExp(r'\S+').allMatches(combinedText).length;
@@ -596,7 +585,7 @@ class _ModernPdfViewerState extends State<ModernPdfViewer>
           : combinedText.split(RegExp(r'\r\n|\r|\n')).length;
       widget.onTextStatsChanged?.call(wordCount, lineCount);
     } catch (e) {
-      log.e('❌ Comprehensive extraction failed: $e');
+      log.e('텍스트 통계 추출 실패: $e');
     } finally {
       // Done loading - hide loader
       if (mounted) {

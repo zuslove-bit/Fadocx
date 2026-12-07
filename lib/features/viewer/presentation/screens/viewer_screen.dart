@@ -1121,6 +1121,9 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
       },
       sheetViewerKey: _sheetViewerKey,
       sheetZoom: _sheetZoom,
+      onSheetZoomChanged: (z) {
+        if ((z - _sheetZoom).abs() > 0.001) setState(() => _sheetZoom = z);
+      },
     );
   }
 

@@ -2,7 +2,6 @@ package com.fadseclab.fadocx
 
 import android.app.Activity
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfDocument
 import android.util.Log
 import org.libreoffice.kit.Document
@@ -253,6 +252,79 @@ UserInstallation=file://$cacheDir/lo_user
         }
     }
 
+    // [작동원리] paintTile이 그림을 써 넣는 큰 직접(direct) 버퍼를 페이지마다 새로 만들지 않고
+    // 하나를 재사용한다(필요한 크기가 더 커질 때만 다시 만든다). 많은 페이지를 변환할 때
+    // 메모리 할당/해제가 줄어 속도와 발열에 도움이 된다. syncLock 안에서만 사용한다.
+    private var paintBuffer: ByteBuffer? = null
+
+    private fun bufferFor(bytes: Int): ByteBuffer {
+        val cur = paintBuffer
+        if (cur != null && cur.capacity() >= bytes) {
+            cur.clear()
+            return cur
+        }
+        val created = ByteBuffer.allocateDirect(bytes)
+        paintBuffer = created
+        return created
+    }
+
+    // [작동원리] 문서의 한 영역을 비트맵으로 그린다. PNG로 압축하지 않는다(예전에는 PNG로
+    // 압축했다가 다시 풀어서 PDF에 넣어 매 페이지 시간과 열이 낭비됐다).
+    // 반환한 비트맵은 호출한 쪽이 recycle 해야 한다.
+    private fun paintBitmap(
+        doc: Document,
+        widthPx: Int,
+        heightPx: Int,
+        posX: Int,
+        posY: Int,
+        twipW: Int,
+        twipH: Int
+    ): Bitmap? {
+        if (widthPx <= 0 || heightPx <= 0 || twipW <= 0 || twipH <= 0) return null
+        val bytes = widthPx.toLong() * heightPx.toLong() * 4L
+        if (bytes > Int.MAX_VALUE) return null
+        val buffer = bufferFor(bytes.toInt())
+        doc.paintTile(buffer, widthPx, heightPx, posX, posY, twipW, twipH)
+        val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        buffer.rewind()
+        bmp.copyPixelsFromBuffer(buffer)
+        return bmp
+    }
+
+    // [작동원리] 글 문서의 페이지 사각형("x, y, w, h; ..." 문자열)을 한 번만 해석해 목록으로 만든다.
+    // 예전에는 페이지마다 문자열을 다시 받아 해석해서 페이지가 많을수록 느려졌다.
+    private fun parsePageRects(raw: String?): List<IntArray> {
+        val rects = ArrayList<IntArray>()
+        if (raw == null) return rects
+        val tokens = raw.trim().split("[,;\\s]+".toRegex()).filter { it.isNotEmpty() }
+        var k = 0
+        while (k + 3 < tokens.size) {
+            try {
+                val x = tokens[k].toDouble().toInt()
+                val y = tokens[k + 1].toDouble().toInt()
+                val w = tokens[k + 2].toDouble().toInt()
+                val h = tokens[k + 3].toDouble().toInt()
+                if (w > 0 && h > 0) rects.add(intArrayOf(x, y, w, h))
+            } catch (e: NumberFormatException) {
+                Log.w(TAG, "page rect parse skipped", e)
+            }
+            k += 4
+        }
+        return rects
+    }
+
+    private fun addBitmapPage(pdf: PdfDocument, bmp: Bitmap, pageNumber: Int) {
+        // PDF 페이지 크기는 포인트 단위(px * 0.5로 줄여 화면 비율을 유지한다)
+        val pw = (bmp.width * 0.5f).toInt().coerceAtLeast(1)
+        val ph = (bmp.height * 0.5f).toInt().coerceAtLeast(1)
+        val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNumber).create())
+        page.canvas.drawBitmap(
+            bmp, null, android.graphics.Rect(0, 0, pw, ph),
+            android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        )
+        pdf.finishPage(page)
+    }
+
     // [작동원리] 글꼴 문제 회피용: 각 페이지를 '그림 그리기(paintTile)'로 렌더링한 뒤
     // Android PdfDocument로 한 장씩 묶어 PDF를 만든다. (그리기 경로는 한글이 정상 표시됨)
     // 글 문서(Writer)는 페이지 사각형별로, 프레젠테이션은 슬라이드별로 그린다.
@@ -264,11 +336,6 @@ UserInstallation=file://$cacheDir/lo_user
             val pdf = PdfDocument()
             var made = 0
             try {
-                val count = when (type) {
-                    Document.DOCTYPE_TEXT -> getPageCount()
-                    Document.DOCTYPE_PRESENTATION -> doc.parts
-                    else -> 0
-                }
                 if (type == Document.DOCTYPE_SPREADSHEET) {
                     // [작동원리] 엑셀: 시트마다 '인쇄 페이지 영역'(있으면) 또는 A4 비율 조각으로 나눠
                     // 가로 1200px 그림으로 그려 PDF 페이지로 만든다(Word/PPT처럼 이어서 스크롤).
@@ -277,19 +344,9 @@ UserInstallation=file://$cacheDir/lo_user
                     for (sIdx in 0 until doc.parts) {
                         if (made >= 120) break
                         doc.setPart(sIdx)
-                        val rects = ArrayList<IntArray>()
+                        var rects: List<IntArray> = emptyList()
                         try {
-                            val raw = doc.partPageRectangles
-                            if (raw != null) {
-                                val nums = Regex("-?\\d+").findAll(raw).map { it.value.toInt() }.toList()
-                                var k = 0
-                                while (k + 3 < nums.size) {
-                                    if (nums[k + 2] > 0 && nums[k + 3] > 0) {
-                                        rects.add(intArrayOf(nums[k], nums[k + 1], nums[k + 2], nums[k + 3]))
-                                    }
-                                    k += 4
-                                }
-                            }
+                            rects = parsePageRects(doc.partPageRectangles)
                         } catch (e: Throwable) {
                             Log.w(TAG, "partPageRectangles unavailable", e)
                         }
@@ -298,47 +355,59 @@ UserInstallation=file://$cacheDir/lo_user
                             val th = doc.documentHeight.toInt()
                             if (tw <= 0 || th <= 0) continue
                             val sliceTh = (tw * 1.4).toInt().coerceAtLeast(1)
+                            val sliced = ArrayList<IntArray>()
                             var y = 0
-                            while (y < th && rects.size < 40) {
-                                rects.add(intArrayOf(0, y, tw, minOf(sliceTh, th - y)))
+                            while (y < th && sliced.size < 40) {
+                                sliced.add(intArrayOf(0, y, tw, minOf(sliceTh, th - y)))
                                 y += sliceTh
                             }
+                            rects = sliced
                         }
                         for (r in rects) {
                             if (made >= 120) break
                             val hPx = (wPx.toLong() * r[3] / r[2]).toInt().coerceIn(1, 1700)
-                            val buffer = ByteBuffer.allocateDirect(wPx * hPx * 4)
-                            doc.paintTile(buffer, wPx, hPx, r[0], r[1], r[2], r[3])
-                            val bmp = Bitmap.createBitmap(wPx, hPx, Bitmap.Config.ARGB_8888)
-                            buffer.rewind()
-                            bmp.copyPixelsFromBuffer(buffer)
-                            val pw = wPx / 2
-                            val ph = (hPx / 2).coerceAtLeast(1)
-                            val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, made + 1).create())
-                            page.canvas.drawBitmap(bmp, null, android.graphics.Rect(0, 0, pw, ph), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
-                            pdf.finishPage(page)
-                            bmp.recycle()
-                            made++
+                            val bmp = paintBitmap(doc, wPx, hPx, r[0], r[1], r[2], r[3]) ?: continue
+                            try {
+                                addBitmapPage(pdf, bmp, made + 1)
+                                made++
+                            } finally {
+                                bmp.recycle()
+                            }
                         }
                     }
-                }
-                for (i in 0 until count) {
-                    // 페이지 하나를 PNG 바이트로 그린다(가로 약 1400px 기준).
-                    val bytes = (if (type == Document.DOCTYPE_TEXT) {
-                        renderTextPage(i, 1400, 2000, 1.0f)
-                    } else {
-                        renderPageHighQuality(i, 1600, 1200, 1.0f)
-                    }) ?: continue
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-                    // PDF 페이지 크기는 포인트 단위(px * 0.5 정도로 축소해 화면 비율 유지)
-                    val pw = (bmp.width * 0.5f).toInt().coerceAtLeast(1)
-                    val ph = (bmp.height * 0.5f).toInt().coerceAtLeast(1)
-                    val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, made + 1).create())
-                    val dst = android.graphics.Rect(0, 0, pw, ph)
-                    page.canvas.drawBitmap(bmp, null, dst, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
-                    pdf.finishPage(page)
-                    bmp.recycle()
-                    made++
+                } else if (type == Document.DOCTYPE_TEXT) {
+                    // 글 문서: 페이지 사각형을 한 번만 읽고, 가로 약 1400px(최대 세로 2000px) 기준으로 그린다.
+                    val rects = parsePageRects(doc.partPageRectangles)
+                    for (r in rects) {
+                        val ratio = minOf(1400.0 / r[2], 2000.0 / r[3])
+                        val w = (r[2] * ratio).toInt().coerceAtLeast(1)
+                        val h = (r[3] * ratio).toInt().coerceAtLeast(1)
+                        val bmp = paintBitmap(doc, w, h, r[0], r[1], r[2], r[3]) ?: continue
+                        try {
+                            addBitmapPage(pdf, bmp, made + 1)
+                            made++
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
+                } else if (type == Document.DOCTYPE_PRESENTATION) {
+                    // 프레젠테이션: 슬라이드마다 1600x1200 안에 맞춰 그린다.
+                    for (i in 0 until doc.parts) {
+                        doc.setPart(i)
+                        val tw = doc.documentWidth.toInt()
+                        val th = doc.documentHeight.toInt()
+                        if (tw <= 0 || th <= 0) continue
+                        val ratio = minOf(1600.0 / tw, 1200.0 / th)
+                        val w = (tw * ratio).toInt().coerceAtLeast(1)
+                        val h = (th * ratio).toInt().coerceAtLeast(1)
+                        val bmp = paintBitmap(doc, w, h, 0, 0, tw, th) ?: continue
+                        try {
+                            addBitmapPage(pdf, bmp, made + 1)
+                            made++
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
                 }
                 if (made > 0) {
                     // 임시 파일에 쓴 뒤 이름을 바꿔, 중간에 끊겨도 깨진 PDF가 남지 않게 한다.
@@ -356,7 +425,10 @@ UserInstallation=file://$cacheDir/lo_user
                 made = 0
             } finally {
                 pdf.close()
+                // 큰 직접 버퍼는 변환이 끝나면 놓아 준다(GC가 회수).
+                paintBuffer = null
             }
+            Log.i(TAG, "saveAsImagePdf: type=$type pages=$made")
             return made
         }
     }
