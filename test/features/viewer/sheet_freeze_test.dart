@@ -27,8 +27,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('제목0'), findsOneWidget);
 
-    await tester.tap(find.text('첫 행 고정'));
+    await tester.tap(find.text('행 고정'));
     await tester.pumpAndSettle();
+    expect(find.text('위 1행 고정'), findsOneWidget);
+    await tester.tap(find.text('위 1행 고정'));
+    await tester.pumpAndSettle();
+    expect(find.text('위 2행 고정'), findsOneWidget); // 2행(제목 줄)까지 고정 가능
     await tester.tap(find.text('첫 열 고정'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -39,7 +43,7 @@ void main() {
     expect(find.text('제목0'), findsWidgets);
     expect(tester.takeException(), isNull);
 
-    await tester.tap(find.text('첫 행 고정'));
+    await tester.tap(find.text('위 2행 고정'));
     await tester.tap(find.text('첫 열 고정'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

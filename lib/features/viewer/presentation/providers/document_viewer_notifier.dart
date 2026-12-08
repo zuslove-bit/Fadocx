@@ -82,14 +82,22 @@ class DocumentViewerNotifier extends Notifier<ParsedDocumentState> {
         case 'xlsx':
         case 'xls':
           log.d('Routing to parseXLSX for: $extension');
-          // [작동원리] 엑셀도 Word/PPT처럼 PDF로 변환해 이어서 스크롤하도록 ODS 스텁으로 보낸다.
-          document = ParsedDocumentEntity(
-            format: 'ODS',
-            sheets: const [],
-            sheetCount: 0,
-            parsedAt: DateTime.now(),
-            sourceFilePath: _filePath,
-          );
+          // [작동원리] 엑셀은 이미지 PDF가 아니라 '표 화면'(글자가 선명하고 확대·열 폭·숨김 열·
+          // 틀 고정을 지원)으로 보여 준다. 네이티브(POI) 파싱이 실패한 파일만 예전처럼
+          // LibreOffice 변환(이미지 PDF) 경로(ODS 스텁)로 대신 연다.
+          try {
+            document = await repository.parseXLSX(_filePath,
+                useNativeParsing: true);
+          } catch (e) {
+            log.w('엑셀 표 파싱 실패, LibreOffice 변환 화면으로 대체: $e');
+            document = ParsedDocumentEntity(
+              format: 'ODS',
+              sheets: const [],
+              sheetCount: 0,
+              parsedAt: DateTime.now(),
+              sourceFilePath: _filePath,
+            );
+          }
         case 'csv':
           log.d('Routing to native CSV parser');
           document = await repository.parseCSV(_filePath);

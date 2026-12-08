@@ -62,7 +62,8 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   List<double> _offsets = const [0.0];
 
   // 틀 고정: 첫 행(데이터 첫 줄)과 첫 열(A열)을 스크롤해도 계속 보이게 한다.
-  bool _freezeRow = false;
+  // 위에서부터 고정할 행 수(0~4). 칩을 누를 때마다 0→1→2→3→4→0으로 바뀐다.
+  int _freezeRows = 0;
   bool _freezeCol = false;
   int get _baseCol => (_freezeCol && _colWidths.length > 1) ? 1 : 0;
   double get _originX => _offsets.length > _baseCol ? _offsets[_baseCol] : 0.0;
@@ -326,7 +327,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     if (row < 0 || col < 0 || row >= _rows.length || col >= _headers.length) {
       return;
     }
-    final targetY = (row - (_freezeRow ? 1 : 0)).clamp(0, _rows.length) * _cellH;
+    final targetY = (row - _freezeSkip).clamp(0, _rows.length) * _cellH;
     if (_vDataController.hasClients) {
       _vDataController.animateTo(
           targetY.clamp(0.0, _vDataController.position.maxScrollExtent),
@@ -412,8 +413,11 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     setState(() => _resizingCol = null);
   }
 
+  /// 실제로 고정되는 행 수(전체 행 수를 넘지 않게).
+  int get _freezeSkip => _freezeRows > _rows.length ? _rows.length : _freezeRows;
+
   void _toggleFreezeRow() {
-    setState(() => _freezeRow = !_freezeRow);
+    setState(() => _freezeRows = (_freezeRows + 1) % 5);
   }
 
   void _toggleFreezeCol() {
@@ -513,7 +517,8 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          chip('첫 행 고정', _freezeRow, _toggleFreezeRow),
+          chip(_freezeRows == 0 ? '행 고정' : '위 $_freezeRows행 고정',
+              _freezeRows > 0, _toggleFreezeRow),
           chip('첫 열 고정', _freezeCol, _toggleFreezeCol),
         ],
       ),
@@ -536,7 +541,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     final fontSize = _fontSize;
     final hdrFontSize = _headerFontSize;
     final physics = PinchLockScrollPhysics(_pinching);
-    final skip = _freezeRow && _rows.isNotEmpty ? 1 : 0;
+    final skip = _freezeSkip;
     final leftW = rhw + (_baseCol == 1 ? _scaledWidths.first : 0.0);
 
     return Stack(
@@ -585,9 +590,9 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
                               isResizing: _resizingCol == 0,
                             ),
                         ]),
-                        if (skip == 1)
+                        for (var fr = 0; fr < skip; fr++)
                           _leftRowWidget(
-                              context, 0, ch, rhw, fontSize, hdrFontSize, colors),
+                              context, fr, ch, rhw, fontSize, hdrFontSize, colors),
                         Expanded(
                           child: ListView.builder(
                             controller: _vRowController,
@@ -626,11 +631,11 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   _colHeadersRow(colors, chh, hdrFontSize, win),
-                                  if (skip == 1)
+                                  for (var fr = 0; fr < skip; fr++)
                                     SizedBox(
                                       height: ch,
                                       child: _dataRowWidget(
-                                          0, ch, fontSize, win, colors),
+                                          fr, ch, fontSize, win, colors),
                                     ),
                                   SizedBox(
                                     height: dataHeight < 0 ? 0 : dataHeight,

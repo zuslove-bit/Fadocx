@@ -62,4 +62,16 @@ void main() {
     final s = File('lib/main.dart').readAsStringSync();
     expect(s, contains('TempCacheCleaner.clean'));
   });
+
+  test('엑셀(xlsx/xls)은 이미지 PDF가 아니라 표 화면(parseXLSX)으로 연결된다', () {
+    final s = File(
+            'lib/features/viewer/presentation/providers/document_viewer_notifier.dart')
+        .readAsStringSync();
+    final i = s.indexOf("case 'xlsx':");
+    expect(i, greaterThanOrEqualTo(0));
+    final block = s.substring(i, s.indexOf("case 'csv':", i));
+    expect(block, contains('repository.parseXLSX'));
+    // 실패했을 때만 ODS(LibreOffice) 대체 경로가 있어야 한다.
+    expect(block, contains('catch'));
+  });
 }
