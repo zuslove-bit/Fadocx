@@ -12,6 +12,8 @@ import 'package:fadocx/services/file_intent_service.dart';
 import 'package:fadocx/l10n/app_localizations.dart';
 import 'package:flutter/services.dart';
 import 'dart:async';
+import 'package:fadocx/core/services/temp_cache_cleaner.dart';
+import 'package:path_provider/path_provider.dart';
 
 final log = Logger();
 
@@ -76,6 +78,16 @@ void main() async {
   } catch (e) {
     log.e('Error clearing thumbnail cache on startup', error: e);
   }
+
+  // [보안/용량] 변환 임시 파일(PDF 캐시)을 오래된 것부터 정리한다. 실행을 늦추지 않도록
+  // 기다리지 않고(백그라운드로) 처리하며, 실패해도 앱 동작에는 영향이 없다.
+  unawaited(() async {
+    try {
+      final tmp = await getTemporaryDirectory();
+      final n = await TempCacheCleaner.clean(tmp);
+      if (n > 0) log.i('임시 변환 파일 $n개 정리');
+    } catch (_) {}
+  }());
 
   runApp(
     ProviderScope(

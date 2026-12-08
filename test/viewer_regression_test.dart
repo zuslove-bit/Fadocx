@@ -43,4 +43,23 @@ void main() {
     expect(s, contains('PinchZoomDetector'));
     expect(s, contains('HwpxPageFixer'));
   });
+
+  test('한글 뷰어: 검색·쪽 이동·위치 기억이 연결되어 있다', () {
+    final s = File('lib/features/viewer/presentation/widgets/hwp_viewer.dart')
+        .readAsStringSync();
+    expect(s, contains('findMatches'));
+    expect(s, contains('ViewerPosition'));
+    expect(s, contains('extractText'));
+  });
+
+  test('보안: 인터넷 권한이 제거되고 백업이 꺼져 있다', () {
+    final s = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+    expect(s, contains('android.permission.INTERNET" tools:node="remove"'));
+    expect(s, contains('android:allowBackup="false"'));
+  });
+
+  test('시작 시 임시 변환 파일 정리가 연결되어 있다', () {
+    final s = File('lib/main.dart').readAsStringSync();
+    expect(s, contains('TempCacheCleaner.clean'));
+  });
 }

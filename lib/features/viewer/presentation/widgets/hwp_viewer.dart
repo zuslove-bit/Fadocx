@@ -1,10 +1,15 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fadocx/core/presentation/widgets/pinch_zoom_detector.dart';
 import 'package:fadocx/features/viewer/data/services/hwpx_page_fixer.dart';
+import 'package:fadocx/features/viewer/domain/text_search.dart';
+import 'package:fadocx/features/viewer/domain/viewer_position.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_rhwp/flutter_rhwp.dart';
+import 'package:hive_flutter/hive_flutter.dart';
 import 'package:logger/logger.dart';
 
 /// HWP / HWPX 문서 뷰어.
@@ -16,6 +21,9 @@ import 'package:logger/logger.dart';
 ///    사본으로 다시 연다(HwpxPageFixer, 원본 파일은 그대로).
 /// 4. `RhwpViewer`가 페이지를 SVG로 렌더링해 스크롤/확대 가능한 화면으로 보여준다.
 ///    두 손가락 핀치로 확대/축소하고, 더블탭으로 '폭 맞춤 ↔ 2배'를 오간다.
+///
+/// 5. 마지막으로 보던 쪽·배율을 기억했다가 다시 열 때 그 자리로 돌아간다.
+/// 6. 오른쪽 위 버튼으로 문서 안 검색, 현재 쪽 글자 복사, 쪽 번호 이동을 할 수 있다.
 ///
 /// LibreOffice Kit(LOKit)과 독립적으로 동작하므로 doc/ppt 등 기존 경로에는 영향이 없다.
 class HwpViewer extends StatefulWidget {
@@ -44,10 +52,22 @@ class _HwpViewerState extends State<HwpViewer> {
   /// 확대/축소 배율을 관리한다(1.0 = 화면 폭에 맞춤).
   final RhwpViewerController _controller = RhwpViewerController();
 
+  // ── 위치 기억 ────────────────────────────────────────
+  static const String _prefsBox = 'simple_prefs';
+  String get _posKey => 'hwp|${widget.filePath}';
+  int _pageCount = 0;
+  Timer? _saveTimer;
+  bool _restored = false;
+
+  // ── 검색 ────────────────────────────────────────────
+  List<String>? _pageTexts; // 0번째가 1쪽. 처음 검색할 때 한 번만 추출한다.
+  bool _loadingText = false;
+
   @override
   void initState() {
     super.initState();
     _documentFuture = _open();
+    _controller.addListener(_scheduleSave);
   }
 
   /// 파일을 읽어 rhwp 문서 객체로 변환한다.
@@ -58,7 +78,51 @@ class _HwpViewerState extends State<HwpViewer> {
     var doc = await Rhwp.open(bytes, fileName: name);
     doc = await _fixLandscapeIfNeeded(doc, bytes, name);
     _document = doc;
+    try {
+      _pageCount = await doc.pageCount;
+    } catch (_) {}
+    unawaited(_restorePosition());
     return doc;
+  }
+
+  /// 저장된 쪽·배율로 돌아간다(문서가 그려진 다음에 한 번만).
+  Future<void> _restorePosition() async {
+    try {
+      final box = await Hive.openBox(_prefsBox);
+      final pos = ViewerPosition.decode(box.get(_posKey));
+      if (pos == null || _pageCount < 1) {
+        _restored = true;
+        return;
+      }
+      final p = pos.clampTo(_pageCount);
+      // 뷰어가 화면에 붙은 뒤여야 이동이 먹히므로 잠시 기다린다.
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      if (!mounted) return;
+      _controller.zoom = p.zoom;
+      if (p.page > 1) await _controller.goToPage(p.page - 1);
+    } catch (e) {
+      _log.d('HWP 위치 복원 건너뜀: $e');
+    } finally {
+      _restored = true;
+    }
+  }
+
+  /// 쪽·배율이 바뀌면 잠깐 모았다가(0.6초) 저장한다.
+  void _scheduleSave() {
+    if (!_restored) return; // 복원 중의 초기값으로 덮어쓰지 않는다.
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 600), _savePosition);
+  }
+
+  Future<void> _savePosition() async {
+    try {
+      final box = await Hive.openBox(_prefsBox);
+      final pos = ViewerPosition(
+        page: _controller.currentPage + 1,
+        zoom: _controller.zoom,
+      );
+      await box.put(_posKey, pos.encode());
+    } catch (_) {}
   }
 
   /// [작동원리] 가로 용지로 저장된 HWPX가 세로로 렌더링되면 보정본으로 바꿔 연다.
@@ -98,6 +162,9 @@ class _HwpViewerState extends State<HwpViewer> {
 
   @override
   void dispose() {
+    _saveTimer?.cancel();
+    if (_restored) unawaited(_savePosition());
+    _controller.removeListener(_scheduleSave);
     // 네이티브(Rust) 쪽 메모리를 해제한다.
     _document?.close();
     _controller.dispose();
@@ -112,6 +179,136 @@ class _HwpViewerState extends State<HwpViewer> {
   void _toggleZoom() {
     final atFit = (_controller.zoom - 1.0).abs() < 0.05;
     _setZoom(atFit ? 2.0 : 1.0);
+  }
+
+  // ── 검색 / 복사 / 쪽 이동 ───────────────────────────
+  /// 모든 쪽의 글자를 한 번만 뽑아 둔다(이후 검색은 메모리에서 바로 한다).
+  Future<List<String>> _ensureTexts() async {
+    final cached = _pageTexts;
+    if (cached != null) return cached;
+    final doc = _document;
+    if (doc == null) return const [];
+    setState(() => _loadingText = true);
+    final out = <String>[];
+    try {
+      for (var i = 0; i < _pageCount; i++) {
+        try {
+          out.add(await doc.extractText(page: i));
+        } catch (_) {
+          out.add('');
+        }
+        // 긴 문서에서 화면이 멈추지 않도록 틈틈이 양보한다.
+        if (i % 8 == 7) await Future<void>.delayed(Duration.zero);
+      }
+    } finally {
+      if (mounted) setState(() => _loadingText = false);
+    }
+    _pageTexts = out;
+    return out;
+  }
+
+  Future<void> _openSearch() async {
+    final texts = await _ensureTexts();
+    if (!mounted) return;
+    final page = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => _HwpSearchSheet(pageTexts: texts),
+    );
+    if (page != null) await _controller.goToPage(page - 1);
+  }
+
+  Future<void> _copyCurrentPage() async {
+    final doc = _document;
+    if (doc == null) return;
+    String text;
+    try {
+      text = (await doc.extractText(page: _controller.currentPage)).trim();
+    } catch (_) {
+      text = '';
+    }
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    if (text.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('이 쪽에는 복사할 글자가 없습니다.')));
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: text));
+    messenger.showSnackBar(SnackBar(
+        content: Text('${_controller.currentPage + 1}쪽 글자를 복사했습니다.')));
+  }
+
+  Future<void> _askPage() async {
+    final input = TextEditingController();
+    final page = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('쪽으로 이동'),
+        content: TextField(
+          controller: input,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(hintText: '1 ~ $_pageCount'),
+          onSubmitted: (v) => Navigator.pop(ctx, int.tryParse(v)),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, int.tryParse(input.text)),
+            child: const Text('이동'),
+          ),
+        ],
+      ),
+    );
+    input.dispose();
+    if (page != null && page >= 1) {
+      await _controller.goToPage(page > _pageCount ? _pageCount - 1 : page - 1);
+    }
+  }
+
+  Widget _overlayButtons() {
+    final scheme = Theme.of(context).colorScheme;
+    Widget btn(IconData icon, String tip, VoidCallback? onTap) => IconButton(
+          tooltip: tip,
+          icon: Icon(icon, size: 20),
+          onPressed: onTap,
+          visualDensity: VisualDensity.compact,
+        );
+    return Positioned(
+      right: 8,
+      bottom: 88,
+      child: Material(
+        color: scheme.surface.withValues(alpha: 0.92),
+        elevation: 3,
+        borderRadius: BorderRadius.circular(24),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _loadingText
+                  ? const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2)),
+                    )
+                  : btn(Icons.search, '문서 안 검색', _openSearch),
+              btn(Icons.copy_all_outlined, '현재 쪽 글자 복사', _copyCurrentPage),
+              ListenableBuilder(
+                listenable: _controller,
+                builder: (context, _) => TextButton(
+                  onPressed: _pageCount > 0 ? _askPage : null,
+                  child: Text('${_controller.currentPage + 1} / $_pageCount'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -136,27 +333,115 @@ class _HwpViewerState extends State<HwpViewer> {
             ),
           );
         }
-        return ListenableBuilder(
-          listenable: _controller,
-          builder: (context, _) {
-            return PinchZoomDetector(
-              zoom: _controller.zoom,
-              minZoom: RhwpViewerController.minZoom,
-              maxZoom: RhwpViewerController.maxZoom,
-              onZoomChanged: _setZoom,
-              onDoubleTap: _toggleZoom,
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: widget.onTap,
-                child: RhwpViewer(
-                  document: snapshot.data!,
-                  controller: _controller,
-                ),
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: ListenableBuilder(
+                listenable: _controller,
+                builder: (context, _) {
+                  return PinchZoomDetector(
+                    zoom: _controller.zoom,
+                    minZoom: RhwpViewerController.minZoom,
+                    maxZoom: RhwpViewerController.maxZoom,
+                    onZoomChanged: _setZoom,
+                    onDoubleTap: _toggleZoom,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: widget.onTap,
+                      child: RhwpViewer(
+                        document: snapshot.data!,
+                        controller: _controller,
+                      ),
+                    ),
+                  );
+                },
               ),
-            );
-          },
+            ),
+            _overlayButtons(),
+          ],
         );
       },
+    );
+  }
+}
+
+/// 검색창: 글자를 입력하면 일치하는 쪽과 앞뒤 문맥을 목록으로 보여 주고, 누르면 그 쪽으로 이동한다.
+class _HwpSearchSheet extends StatefulWidget {
+  const _HwpSearchSheet({required this.pageTexts});
+
+  final List<String> pageTexts;
+
+  @override
+  State<_HwpSearchSheet> createState() => _HwpSearchSheetState();
+}
+
+class _HwpSearchSheetState extends State<_HwpSearchSheet> {
+  final TextEditingController _query = TextEditingController();
+  List<TextMatch> _results = const [];
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottom = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottom),
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.6,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: TextField(
+                controller: _query,
+                autofocus: true,
+                textInputAction: TextInputAction.search,
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search),
+                  hintText: '찾을 글자를 입력하세요',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                onChanged: (v) =>
+                    setState(() => _results = findMatches(widget.pageTexts, v)),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _query.text.trim().isEmpty
+                      ? ''
+                      : _results.isEmpty
+                          ? '일치하는 내용이 없습니다.'
+                          : '${_results.length}건${_results.length >= 200 ? ' 이상' : ''}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ),
+            Expanded(
+              child: ListView.separated(
+                itemCount: _results.length,
+                separatorBuilder: (_, __) => const Divider(height: 1),
+                itemBuilder: (ctx, i) {
+                  final m = _results[i];
+                  return ListTile(
+                    dense: true,
+                    leading: Text('${m.page}쪽'),
+                    title: Text(m.snippet, maxLines: 2, overflow: TextOverflow.ellipsis),
+                    onTap: () => Navigator.pop(context, m.page),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

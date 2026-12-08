@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fadocx/services/file_intent_service.dart';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:path_provider/path_provider.dart';
@@ -70,6 +71,8 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
   String? _pdfPath;
   bool _convertTried = false;
   bool _converting = false;
+  // [작동원리] 변환 중에는 첫 쪽(슬라이드)만 먼저 그려 보여 주어 '열리는 중' 체감 시간을 줄인다.
+  Uint8List? _previewPng;
   static const _convertible = {
     'PPT', 'PPTX', 'ODP', 'DOCX', 'DOC', 'RTF', 'ODT', 'OTT', 'ODS'
   };
@@ -94,6 +97,33 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
     }
   }
 
+  /// [작동원리] 지금 보는 PDF(또는 PDF로 변환된 문서)의 사본을, 사용자가 고른 폴더에 저장한다.
+  /// 원본 문서는 그대로 두고, 같은 이름이 있으면 덮어쓰지 않고 번호를 붙인다.
+  Future<void> _savePdfCopy() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final src = File(_pdfPath ?? widget.filePath);
+      if (!src.existsSync()) {
+        messenger.showSnackBar(const SnackBar(content: Text('저장할 PDF를 찾을 수 없습니다.')));
+        return;
+      }
+      final dir = await FilePicker.getDirectoryPath(dialogTitle: 'PDF를 저장할 폴더 선택');
+      if (dir == null) return;
+      final base = widget.fileName?.replaceFirst(RegExp(r'\.[^./\\]+$'), '') ??
+          'document';
+      var target = File('$dir/$base.pdf');
+      var n = 1;
+      while (target.existsSync()) {
+        target = File('$dir/$base ($n).pdf');
+        n++;
+      }
+      await src.copy(target.path);
+      messenger.showSnackBar(SnackBar(content: Text('저장했습니다: ${target.path}')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('저장하지 못했습니다: $e')));
+    }
+  }
+
   Future<void> _convertToPdf() async {
     String? out;
     try {
@@ -107,6 +137,15 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
         if (f.existsSync()) f.deleteSync(); // 깨진 캐시 제거
         await LOKitService.init();
         await LOKitService.loadDocument(widget.filePath);
+        try {
+          final png = await LOKitService.renderPageFit(
+              part: 0, maxWidth: 1080, maxHeight: 1920);
+          if (mounted && png != null && png.isNotEmpty) {
+            setState(() => _previewPng = png);
+          }
+        } catch (e) {
+          _log.d('첫 쪽 미리보기 생략: $e');
+        }
         final ok = await LOKitService.convertToPdf(f.path);
         await LOKitService.closeDocument();
         if (ok && _isValidPdf(f)) {
@@ -122,6 +161,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
     setState(() {
       _pdfPath = out;
       _converting = false;
+      _previewPng = null;
     });
   }
   // [작동원리] PDF를 처음 열 때 한 번만 저장된 마지막 페이지로 이동하고(_posRestored),
@@ -957,6 +997,50 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
         WidgetsBinding.instance.addPostFrameCallback((_) => _convertToPdf());
       }
       if (_converting) {
+        final preview = _previewPng;
+        if (preview != null) {
+          // 첫 쪽을 먼저 보여 주고, 나머지는 준비되는 대로 이어서 열린다.
+          return Stack(
+            children: [
+              Positioned.fill(
+                child: InteractiveViewer(
+                  child: Center(
+                    child: Image.memory(preview,
+                        fit: BoxFit.contain, gaplessPlayback: true),
+                  ),
+                ),
+              ),
+              const Positioned(
+                left: 0,
+                right: 0,
+                bottom: 96,
+                child: Center(
+                  child: Material(
+                    color: Colors.black54,
+                    shape: StadiumBorder(),
+                    child: Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white)),
+                          SizedBox(width: 10),
+                          Text('나머지 쪽을 준비하는 중...',
+                              style: TextStyle(color: Colors.white)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
         return const Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -2589,6 +2673,14 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
               onTap: () {
                 ref.read(themeModeProvider.notifier).toggleThemeMode();
               },
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _buildTile(
+              icon: Icons.save_alt,
+              label: 'PDF 저장',
+              onTap: _savePdfCopy,
             ),
           ),
         ],

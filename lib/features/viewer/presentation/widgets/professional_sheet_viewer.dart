@@ -61,6 +61,15 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   List<double> _scaledWidths = const [];
   List<double> _offsets = const [0.0];
 
+  // 틀 고정: 첫 행(데이터 첫 줄)과 첫 열(A열)을 스크롤해도 계속 보이게 한다.
+  bool _freezeRow = false;
+  bool _freezeCol = false;
+  int get _baseCol => (_freezeCol && _colWidths.length > 1) ? 1 : 0;
+  double get _originX => _offsets.length > _baseCol ? _offsets[_baseCol] : 0.0;
+  // 고정 열(A열) 하나만 그리기 위한 폭/위치 목록
+  List<double> _frozenWidths = const [];
+  List<double> _frozenOffsets = const [0.0];
+
   // 가로 병합(행 -> 첫 열 -> 열 개수)과 행별 '넓게 그릴 셀' 캐시(배율과 무관).
   late Map<int, Map<int, int>> _mergeSpans;
   final Map<int, Map<int, int>> _spanCache = <int, Map<int, int>>{};
@@ -139,12 +148,14 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     _scaledWidths =
         List<double>.generate(_colWidths.length, (i) => _colWidths[i] * _zoom);
     _offsets = prefixOffsets(_scaledWidths);
+    _frozenWidths = _scaledWidths.isEmpty ? const [] : [_scaledWidths.first];
+    _frozenOffsets = prefixOffsets(_frozenWidths);
     _updateWindow();
   }
 
   /// 가로 스크롤 위치와 화면 폭으로 '지금 그릴 열 범위'를 구한다.
   void _updateWindow() {
-    final x = _hController.hasClients ? _hController.offset : 0.0;
+    final x = (_hController.hasClients ? _hController.offset : 0.0) + _originX;
     final width = _viewportWidth > 0 ? _viewportWidth : 600.0;
     final next = visibleColumnRange(_offsets, x, width);
     if (_window.value != next) {
@@ -196,7 +207,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   double get _cellH => _baseCellH * _zoom;
   double get _rowHdrW => _baseRowHdrW * _zoom;
   double get _colHdrH => _baseColHdrH * _zoom;
-  double get _totalW => _offsets.isEmpty ? 0.0 : _offsets.last;
+  double get _totalW => _offsets.isEmpty ? 0.0 : _offsets.last - _originX;
 
   /// 글자 크기: 배율을 따라가되 너무 작아져 읽을 수 없게 되지는 않는다.
   double get _fontSize =>
@@ -315,14 +326,14 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     if (row < 0 || col < 0 || row >= _rows.length || col >= _headers.length) {
       return;
     }
-    final targetY = row * _cellH;
+    final targetY = (row - (_freezeRow ? 1 : 0)).clamp(0, _rows.length) * _cellH;
     if (_vDataController.hasClients) {
       _vDataController.animateTo(
           targetY.clamp(0.0, _vDataController.position.maxScrollExtent),
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOut);
     }
-    final targetX = _offsets[col];
+    final targetX = (_offsets[col] - _originX).clamp(0.0, double.infinity).toDouble();
     if (_hController.hasClients) {
       _hController.animateTo(
           targetX.clamp(0.0, _hController.position.maxScrollExtent),
@@ -401,6 +412,21 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     setState(() => _resizingCol = null);
   }
 
+  void _toggleFreezeRow() {
+    setState(() => _freezeRow = !_freezeRow);
+  }
+
+  void _toggleFreezeCol() {
+    setState(() {
+      _freezeCol = !_freezeCol;
+      _recomputeLayout();
+    });
+    // 열 기준점이 바뀌었으므로 가로 위치를 처음으로 되돌린다.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _hController.hasClients) _hController.jumpTo(0);
+    });
+  }
+
   @override
   void dispose() {
     _vRowController.removeListener(_syncRowToData);
@@ -412,6 +438,86 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     _window.dispose();
     _pinching.dispose();
     super.dispose();
+  }
+
+  /// 한 줄(데이터 행)을 만드는 공통 함수. 위쪽 고정 줄과 스크롤 목록이 같이 쓴다.
+  Widget _dataRowWidget(int ri, double ch, double fontSize, _ColumnWindow win,
+      _ThemeColors colors) {
+    return _DataRow(
+      row: _rows[ri],
+      ri: ri,
+      widths: _scaledWidths,
+      offsets: _offsets,
+      window: win,
+      baseCol: _baseCol,
+      originX: _originX,
+      spans: _spansFor(ri),
+      ch: ch,
+      colors: colors,
+      odd: ri.isOdd,
+      isHighlighted: _isHighlighted,
+      isCellSelected: _isCellSelected,
+      onCellTap: _toggleCell,
+      fontSize: fontSize,
+    );
+  }
+
+  /// 왼쪽 패널의 한 줄: 행 번호 + (열 고정이면) A열 셀.
+  Widget _leftRowWidget(BuildContext ctx, int ri, double ch, double rhw,
+      double fontSize, double hdrFontSize, _ThemeColors colors) {
+    final hdr = _RowHdrCell(
+      label: _formatNumber(ctx, ri + 1),
+      h: ch,
+      colors: colors,
+      sel: _selRow == ri || _selectAll,
+      fontSize: hdrFontSize,
+      onTap: () => _toggleRow(ri),
+    );
+    if (_baseCol == 0) return hdr;
+    return Row(children: [
+      SizedBox(width: rhw, height: ch, child: hdr),
+      _DataRow(
+        row: _rows[ri],
+        ri: ri,
+        widths: _frozenWidths,
+        offsets: _frozenOffsets,
+        window: (first: 0, last: 1),
+        baseCol: 0,
+        originX: 0,
+        spans: const <int, int>{},
+        ch: ch,
+        colors: colors,
+        odd: ri.isOdd,
+        isHighlighted: _isHighlighted,
+        isCellSelected: _isCellSelected,
+        onCellTap: _toggleCell,
+        fontSize: fontSize,
+      ),
+    ]);
+  }
+
+  Widget _freezeButtons(_ThemeColors c) {
+    Widget chip(String label, bool on, VoidCallback onTap) => Padding(
+          padding: const EdgeInsets.only(left: 6),
+          child: FilterChip(
+            label: Text(label, style: const TextStyle(fontSize: 12)),
+            selected: on,
+            onSelected: (_) => onTap(),
+            visualDensity: VisualDensity.compact,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+        );
+    return Positioned(
+      right: 8,
+      bottom: 88,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          chip('첫 행 고정', _freezeRow, _toggleFreezeRow),
+          chip('첫 열 고정', _freezeCol, _toggleFreezeCol),
+        ],
+      ),
+    );
   }
 
   @override
@@ -430,10 +536,12 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     final fontSize = _fontSize;
     final hdrFontSize = _headerFontSize;
     final physics = PinchLockScrollPhysics(_pinching);
+    final skip = _freezeRow && _rows.isNotEmpty ? 1 : 0;
+    final leftW = rhw + (_baseCol == 1 ? _scaledWidths.first : 0.0);
 
-    return Column(
+    return Stack(
       children: [
-        Expanded(
+        Positioned.fill(
           child: PinchZoomDetector(
             zoom: _zoom,
             minZoom: _minZoom,
@@ -453,31 +561,47 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Column(
-                    children: [
-                      _cornerCell(rhw, chh, colors, hdrFontSize),
-                      Expanded(
-                        child: SizedBox(
-                          width: rhw,
+                  // 왼쪽 고정 패널: 모서리 + 행 번호(+ 고정된 A열)
+                  SizedBox(
+                    width: leftW,
+                    child: Column(
+                      children: [
+                        Row(children: [
+                          _cornerCell(rhw, chh, colors, hdrFontSize),
+                          if (_baseCol == 1)
+                            _ColHdrCell(
+                              label: _headers.first,
+                              w: _scaledWidths.first,
+                              h: chh,
+                              colors: colors,
+                              sel: _selCol == 0 || _selectAll,
+                              fontSize: hdrFontSize,
+                              onTap: () => _toggleCol(0),
+                              onResizeStart: (dx) => _onColResizeStart(0, dx),
+                              onResizeUpdate:
+                                  _resizingCol == 0 ? _onColResizeUpdate : null,
+                              onResizeEnd:
+                                  _resizingCol == 0 ? _onColResizeEnd : null,
+                              isResizing: _resizingCol == 0,
+                            ),
+                        ]),
+                        if (skip == 1)
+                          _leftRowWidget(
+                              context, 0, ch, rhw, fontSize, hdrFontSize, colors),
+                        Expanded(
                           child: ListView.builder(
                             controller: _vRowController,
                             physics: physics,
                             itemExtent: ch,
-                            itemCount: _rows.length,
+                            itemCount: _rows.length - skip,
                             cacheExtent: 800,
                             padding: EdgeInsets.zero,
-                            itemBuilder: (ctx, i) => _RowHdrCell(
-                              label: _formatNumber(ctx, i + 1),
-                              h: ch,
-                              colors: colors,
-                              sel: _selRow == i || _selectAll,
-                              fontSize: hdrFontSize,
-                              onTap: () => _toggleRow(i),
-                            ),
+                            itemBuilder: (ctx, i) => _leftRowWidget(ctx, i + skip,
+                                ch, rhw, fontSize, hdrFontSize, colors),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                   Expanded(
                     child: LayoutBuilder(
@@ -489,47 +613,40 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
                           });
                         }
                         final availableHeight = constraints.maxHeight;
-                        final dataHeight = availableHeight - chh;
+                        final dataHeight = availableHeight - chh - skip * ch;
                         return SingleChildScrollView(
                           controller: _hController,
                           scrollDirection: Axis.horizontal,
                           physics: physics,
                           child: SizedBox(
                             width: totalW,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                _colHeadersRow(colors, chh, hdrFontSize),
-                                SizedBox(
-                                  height: dataHeight < 0 ? 0 : dataHeight,
-                                  child: ValueListenableBuilder<_ColumnWindow>(
-                                    valueListenable: _window,
-                                    builder: (ctx, win, _) => ListView.builder(
+                            child: ValueListenableBuilder<_ColumnWindow>(
+                              valueListenable: _window,
+                              builder: (ctx, win, _) => Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _colHeadersRow(colors, chh, hdrFontSize, win),
+                                  if (skip == 1)
+                                    SizedBox(
+                                      height: ch,
+                                      child: _dataRowWidget(
+                                          0, ch, fontSize, win, colors),
+                                    ),
+                                  SizedBox(
+                                    height: dataHeight < 0 ? 0 : dataHeight,
+                                    child: ListView.builder(
                                       controller: _vDataController,
                                       physics: physics,
                                       itemExtent: ch,
-                                      itemCount: _rows.length,
+                                      itemCount: _rows.length - skip,
                                       cacheExtent: 800,
                                       padding: EdgeInsets.zero,
-                                      itemBuilder: (ctx, ri) => _DataRow(
-                                        row: _rows[ri],
-                                        ri: ri,
-                                        widths: _scaledWidths,
-                                        offsets: _offsets,
-                                        window: win,
-                                        spans: _spansFor(ri),
-                                        ch: ch,
-                                        colors: colors,
-                                        odd: ri.isOdd,
-                                        isHighlighted: _isHighlighted,
-                                        isCellSelected: _isCellSelected,
-                                        onCellTap: _toggleCell,
-                                        fontSize: fontSize,
-                                      ),
+                                      itemBuilder: (ctx, i) => _dataRowWidget(
+                                          i + skip, ch, fontSize, win, colors),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         );
@@ -541,6 +658,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
             ),
           ),
         ),
+        _freezeButtons(colors),
       ],
     );
   }
@@ -567,36 +685,34 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
         ),
       );
 
-  /// 열 머리글 줄: 보이는 열 범위만 만든다.
-  Widget _colHeadersRow(_ThemeColors c, double ch, double fontSize) =>
-      ValueListenableBuilder<_ColumnWindow>(
-        valueListenable: _window,
-        builder: (context, win, _) {
-          final children = <Widget>[];
-          if (win.first > 0 && win.first < _offsets.length) {
-            children.add(SizedBox(width: _offsets[win.first], height: ch));
-          }
-          final last = win.last > _headers.length ? _headers.length : win.last;
-          for (var i = win.first; i < last; i++) {
-            final cw = _scaledWidths[i];
-            if (cw <= 0.5) continue; // 숨김 열
-            children.add(_ColHdrCell(
-              label: _headers[i],
-              w: cw,
-              h: ch,
-              colors: c,
-              sel: _selCol == i || _selectAll,
-              fontSize: fontSize,
-              onTap: () => _toggleCol(i),
-              onResizeStart: (dx) => _onColResizeStart(i, dx),
-              onResizeUpdate: _resizingCol == i ? _onColResizeUpdate : null,
-              onResizeEnd: _resizingCol == i ? _onColResizeEnd : null,
-              isResizing: _resizingCol == i,
-            ));
-          }
-          return SizedBox(height: ch, child: Row(children: children));
-        },
-      );
+  /// 열 머리글 줄: 보이는 열 범위만 만든다(고정 열은 왼쪽 패널에서 따로 그린다).
+  Widget _colHeadersRow(
+      _ThemeColors c, double ch, double fontSize, _ColumnWindow win) {
+    final children = <Widget>[];
+    final first = win.first < _baseCol ? _baseCol : win.first;
+    if (first < _offsets.length && _offsets[first] - _originX > 0) {
+      children.add(SizedBox(width: _offsets[first] - _originX, height: ch));
+    }
+    final last = win.last > _headers.length ? _headers.length : win.last;
+    for (var i = first; i < last; i++) {
+      final cw = _scaledWidths[i];
+      if (cw <= 0.5) continue; // 숨김 열
+      children.add(_ColHdrCell(
+        label: _headers[i],
+        w: cw,
+        h: ch,
+        colors: c,
+        sel: _selCol == i || _selectAll,
+        fontSize: fontSize,
+        onTap: () => _toggleCol(i),
+        onResizeStart: (dx) => _onColResizeStart(i, dx),
+        onResizeUpdate: _resizingCol == i ? _onColResizeUpdate : null,
+        onResizeEnd: _resizingCol == i ? _onColResizeEnd : null,
+        isResizing: _resizingCol == i,
+      ));
+    }
+    return SizedBox(height: ch, child: Row(children: children));
+  }
 }
 
 // ── Row header cell ──────────────────────────────────────
@@ -755,6 +871,8 @@ class _DataRow extends StatelessWidget {
   final List<double> widths;
   final List<double> offsets;
   final _ColumnWindow window;
+  final int baseCol;
+  final double originX;
   final Map<int, int> spans;
   final double ch;
   final _ThemeColors colors;
@@ -770,6 +888,8 @@ class _DataRow extends StatelessWidget {
     required this.widths,
     required this.offsets,
     required this.window,
+    required this.baseCol,
+    required this.originX,
     required this.spans,
     required this.ch,
     required this.colors,
@@ -785,7 +905,7 @@ class _DataRow extends StatelessWidget {
     final n = widths.length;
     final children = <Widget>[];
     var started = false;
-    var ci = 0;
+    var ci = baseCol;
     while (ci < n) {
       final span = spans[ci] ?? 1;
       final end = ci + span > n ? n : ci + span;
@@ -796,8 +916,8 @@ class _DataRow extends StatelessWidget {
       if (ci >= window.last) break; // 화면 오른쪽 밖
       if (!started) {
         started = true;
-        if (offsets[ci] > 0) {
-          children.add(SizedBox(width: offsets[ci], height: ch));
+        if (offsets[ci] - originX > 0) {
+          children.add(SizedBox(width: offsets[ci] - originX, height: ch));
         }
       }
       final w = offsets[end] - offsets[ci];
