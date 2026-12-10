@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:fadocx/core/presentation/widgets/pinch_zoom_detector.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:fadocx/features/viewer/domain/entities/sheet_entity.dart';
 import 'package:fadocx/features/viewer/domain/sheet_layout.dart';
 import 'package:fadocx/l10n/app_localizations.dart';
@@ -64,8 +67,20 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   // 틀 고정: 첫 행(데이터 첫 줄)과 첫 열(A열)을 스크롤해도 계속 보이게 한다.
   // 위에서부터 고정할 행 수(0~4). 칩을 누를 때마다 0→1→2→3→4→0으로 바뀐다.
   int _freezeRows = 0;
-  bool _freezeCol = false;
-  int get _baseCol => (_freezeCol && _colWidths.length > 1) ? 1 : 0;
+  // 왼쪽에서부터 고정할 열 수(0~3). 칩을 누를 때마다 0→1→2→3→0으로 바뀐다.
+  int _freezeCols = 0;
+  // 스크롤되는 열이 최소 1개는 남도록 고정 열 수를 제한한다.
+  int get _baseCol {
+    final max = _colWidths.length - 1;
+    return max <= 0 ? 0 : (_freezeCols > max ? max : _freezeCols);
+  }
+
+  // 필터·정렬: [_rowMap]이 null이 아니면 화면에는 그 목록의 행만, 그 순서로 보인다.
+  int? _filterCol;
+  String _filterText = '';
+  int? _sortCol;
+  bool _sortAsc = true;
+  List<int>? _rowMap;
   double get _originX => _offsets.length > _baseCol ? _offsets[_baseCol] : 0.0;
   // 고정 열(A열) 하나만 그리기 위한 폭/위치 목록
   List<double> _frozenWidths = const [];
@@ -141,6 +156,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     );
     _mergeSpans = horizontalMergeSpans(widget.sheet.merges);
     _spanCache.clear();
+    _rebuildRowMap();
     _recomputeLayout();
   }
 
@@ -149,7 +165,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     _scaledWidths =
         List<double>.generate(_colWidths.length, (i) => _colWidths[i] * _zoom);
     _offsets = prefixOffsets(_scaledWidths);
-    _frozenWidths = _scaledWidths.isEmpty ? const [] : [_scaledWidths.first];
+    _frozenWidths = _scaledWidths.take(_baseCol).toList();
     _frozenOffsets = prefixOffsets(_frozenWidths);
     _updateWindow();
   }
@@ -327,7 +343,8 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     if (row < 0 || col < 0 || row >= _rows.length || col >= _headers.length) {
       return;
     }
-    final targetY = (row - _freezeSkip).clamp(0, _rows.length) * _cellH;
+    final pos = _rowMap != null ? _rowMap!.indexOf(row) : row - _freezeSkip;
+    final targetY = (pos < 0 ? 0 : pos) * _cellH;
     if (_vDataController.hasClients) {
       _vDataController.animateTo(
           targetY.clamp(0.0, _vDataController.position.maxScrollExtent),
@@ -417,12 +434,151 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   int get _freezeSkip => _freezeRows > _rows.length ? _rows.length : _freezeRows;
 
   void _toggleFreezeRow() {
-    setState(() => _freezeRows = (_freezeRows + 1) % 5);
+    setState(() {
+      _freezeRows = (_freezeRows + 1) % 5;
+      _rebuildRowMap();
+    });
+  }
+
+  /// 필터·정렬 조건에 맞춰 화면에 보일 행 목록을 다시 만든다(조건이 없으면 null).
+  void _rebuildRowMap() {
+    final active = (_filterCol != null && _filterText.trim().isNotEmpty) ||
+        _sortCol != null;
+    _rowMap = active
+        ? filterSortRows(
+            rows: _rows,
+            startRow: _freezeSkip,
+            filterCol: _filterCol,
+            filterText: _filterText,
+            sortCol: _sortCol,
+            ascending: _sortAsc,
+          )
+        : null;
+  }
+
+  int get _displayCount =>
+      _rowMap != null ? _rowMap!.length : _rows.length - _freezeSkip;
+
+  int _displayRow(int i) => _rowMap != null ? _rowMap![i] : i + _freezeSkip;
+
+  /// 열 이름(A, B…)에 첫 제목 줄의 글자를 덧붙여 고르기 쉽게 한다.
+  String _colChoiceLabel(int c) {
+    final hdrRow = _rows[(_freezeSkip > 0 ? _freezeSkip - 1 : 0)
+        .clamp(0, _rows.length - 1)];
+    var t = c < hdrRow.length ? hdrRow[c].replaceAll('\n', ' ').trim() : '';
+    if (t.length > 14) t = '${t.substring(0, 14)}…';
+    return t.isEmpty ? _headers[c] : '${_headers[c]}  $t';
+  }
+
+  Future<void> _openFilterSheet() async {
+    var col = _filterCol ?? _sortCol ?? 0;
+    if (col >= _colWidths.length || _colWidths[col] <= 0) {
+      // 숨김 열은 목록에 없으므로 처음 보이는 열로 맞춘다.
+      col = _colWidths.indexWhere((w) => w > 0);
+      if (col < 0) return;
+    }
+    final input = TextEditingController(text: _filterText);
+    var sortMode = _sortCol == null ? 0 : (_sortAsc ? 1 : 2); // 0 없음, 1 오름, 2 내림
+    final applied = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('필터 · 정렬'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('열 선택'),
+                DropdownButton<int>(
+                  isExpanded: true,
+                  value: col,
+                  items: [
+                    for (var c = 0; c < _headers.length; c++)
+                      if (_colWidths[c] > 0)
+                        DropdownMenuItem(value: c, child: Text(_colChoiceLabel(c), overflow: TextOverflow.ellipsis)),
+                  ],
+                  onChanged: (v) => setLocal(() => col = v ?? col),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: input,
+                  decoration: const InputDecoration(
+                    labelText: '이 글자가 들어간 행만 보기',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text('정렬'),
+                Wrap(spacing: 8, children: [
+                  ChoiceChip(label: const Text('안 함'), selected: sortMode == 0, onSelected: (_) => setLocal(() => sortMode = 0)),
+                  ChoiceChip(label: const Text('오름차순'), selected: sortMode == 1, onSelected: (_) => setLocal(() => sortMode = 1)),
+                  ChoiceChip(label: const Text('내림차순'), selected: sortMode == 2, onSelected: (_) => setLocal(() => sortMode = 2)),
+                ]),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                input.text = '';
+                sortMode = 0;
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('해제'),
+            ),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('적용')),
+          ],
+        ),
+      ),
+    );
+    final text = input.text;
+    input.dispose();
+    if (applied != true || !mounted) return;
+    setState(() {
+      _filterCol = text.trim().isEmpty ? null : col;
+      _filterText = text;
+      _sortCol = sortMode == 0 ? null : col;
+      _sortAsc = sortMode != 2;
+      _rebuildRowMap();
+    });
+    if (_vDataController.hasClients) _vDataController.jumpTo(0);
+  }
+
+  /// 지금 화면에 보이는 그대로(고정 행 + 필터·정렬 결과, 숨김 열 제외) CSV 파일로 저장한다.
+  Future<void> _exportCsv() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final visible = <List<String>>[
+        for (var r = 0; r < _freezeSkip; r++) _rows[r],
+        for (var i = 0; i < _displayCount; i++) _rows[_displayRow(i)],
+      ];
+      final hidden = <int>{
+        for (var c = 0; c < _colWidths.length; c++)
+          if (_colWidths[c] <= 0) c,
+      };
+      final csv = rowsToCsv(visible, hiddenCols: hidden);
+      final dir = await FilePicker.getDirectoryPath(dialogTitle: 'CSV를 저장할 폴더 선택');
+      if (dir == null) return;
+      final base = widget.sheet.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+      var target = File('$dir/$base.csv');
+      var n = 1;
+      while (target.existsSync()) {
+        target = File('$dir/$base ($n).csv');
+        n++;
+      }
+      await target.writeAsString(csv);
+      messenger.showSnackBar(SnackBar(content: Text('저장했습니다: ${target.path}')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('저장하지 못했습니다: $e')));
+    }
   }
 
   void _toggleFreezeCol() {
     setState(() {
-      _freezeCol = !_freezeCol;
+      _freezeCols = (_freezeCols + 1) % 4;
       _recomputeLayout();
     });
     // 열 기준점이 바뀌었으므로 가로 위치를 처음으로 되돌린다.
@@ -485,7 +641,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
         ri: ri,
         widths: _frozenWidths,
         offsets: _frozenOffsets,
-        window: (first: 0, last: 1),
+        window: (first: 0, last: _baseCol),
         baseCol: 0,
         originX: 0,
         spans: const <int, int>{},
@@ -501,25 +657,29 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
   }
 
   Widget _freezeButtons(_ThemeColors c) {
-    Widget chip(String label, bool on, VoidCallback onTap) => Padding(
-          padding: const EdgeInsets.only(left: 6),
-          child: FilterChip(
-            label: Text(label, style: const TextStyle(fontSize: 12)),
-            selected: on,
-            onSelected: (_) => onTap(),
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
+    Widget chip(String label, bool on, VoidCallback onTap) => FilterChip(
+          label: Text(label, style: const TextStyle(fontSize: 12)),
+          selected: on,
+          onSelected: (_) => onTap(),
+          visualDensity: VisualDensity.compact,
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
         );
     return Positioned(
+      left: 8,
       right: 8,
       bottom: 88,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+      child: Wrap(
+        alignment: WrapAlignment.end,
+        spacing: 6,
+        runSpacing: 2,
         children: [
           chip(_freezeRows == 0 ? '행 고정' : '위 $_freezeRows행 고정',
               _freezeRows > 0, _toggleFreezeRow),
-          chip('첫 열 고정', _freezeCol, _toggleFreezeCol),
+          chip(_freezeCols == 0 ? '열 고정' : '왼쪽 $_freezeCols열 고정',
+              _freezeCols > 0, _toggleFreezeCol),
+          chip(_rowMap == null ? '필터·정렬' : '필터·정렬 (${_rowMap!.length}행)',
+              _rowMap != null, _openFilterSheet),
+          chip('CSV 저장', false, _exportCsv),
         ],
       ),
     );
@@ -542,7 +702,7 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
     final hdrFontSize = _headerFontSize;
     final physics = PinchLockScrollPhysics(_pinching);
     final skip = _freezeSkip;
-    final leftW = rhw + (_baseCol == 1 ? _scaledWidths.first : 0.0);
+    final leftW = rhw + _offsets[_baseCol];
 
     return Stack(
       children: [
@@ -573,21 +733,21 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
                       children: [
                         Row(children: [
                           _cornerCell(rhw, chh, colors, hdrFontSize),
-                          if (_baseCol == 1)
+                          for (var fc = 0; fc < _baseCol; fc++)
                             _ColHdrCell(
-                              label: _headers.first,
-                              w: _scaledWidths.first,
+                              label: _headers[fc],
+                              w: _scaledWidths[fc],
                               h: chh,
                               colors: colors,
-                              sel: _selCol == 0 || _selectAll,
+                              sel: _selCol == fc || _selectAll,
                               fontSize: hdrFontSize,
-                              onTap: () => _toggleCol(0),
-                              onResizeStart: (dx) => _onColResizeStart(0, dx),
+                              onTap: () => _toggleCol(fc),
+                              onResizeStart: (dx) => _onColResizeStart(fc, dx),
                               onResizeUpdate:
-                                  _resizingCol == 0 ? _onColResizeUpdate : null,
+                                  _resizingCol == fc ? _onColResizeUpdate : null,
                               onResizeEnd:
-                                  _resizingCol == 0 ? _onColResizeEnd : null,
-                              isResizing: _resizingCol == 0,
+                                  _resizingCol == fc ? _onColResizeEnd : null,
+                              isResizing: _resizingCol == fc,
                             ),
                         ]),
                         for (var fr = 0; fr < skip; fr++)
@@ -598,11 +758,11 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
                             controller: _vRowController,
                             physics: physics,
                             itemExtent: ch,
-                            itemCount: _rows.length - skip,
+                            itemCount: _displayCount,
                             cacheExtent: 800,
                             padding: EdgeInsets.zero,
-                            itemBuilder: (ctx, i) => _leftRowWidget(ctx, i + skip,
-                                ch, rhw, fontSize, hdrFontSize, colors),
+                            itemBuilder: (ctx, i) => _leftRowWidget(ctx,
+                                _displayRow(i), ch, rhw, fontSize, hdrFontSize, colors),
                           ),
                         ),
                       ],
@@ -643,11 +803,11 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
                                       controller: _vDataController,
                                       physics: physics,
                                       itemExtent: ch,
-                                      itemCount: _rows.length - skip,
+                                      itemCount: _displayCount,
                                       cacheExtent: 800,
                                       padding: EdgeInsets.zero,
                                       itemBuilder: (ctx, i) => _dataRowWidget(
-                                          i + skip, ch, fontSize, win, colors),
+                                          _displayRow(i), ch, fontSize, win, colors),
                                     ),
                                   ),
                                 ],
@@ -935,7 +1095,7 @@ class _DataRow extends StatelessWidget {
   Widget _cell(int ci, double width) {
     final highlighted = isHighlighted(ri, ci);
     final cellSel = isCellSelected(ri, ci);
-    final text = ci < row.length ? row[ci] : '';
+    final text = ci < row.length ? row[ci].replaceAll('\n', ' ') : '';
 
     return GestureDetector(
       onTap: () => onCellTap(ri, ci),

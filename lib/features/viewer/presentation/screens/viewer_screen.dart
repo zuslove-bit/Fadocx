@@ -1,3 +1,4 @@
+import 'package:fadocx/features/viewer/domain/viewer_diagnostics.dart';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -126,6 +127,14 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
 
   Future<void> _convertToPdf() async {
     String? out;
+    // 엑셀 표 화면을 못 열어 이미지 화면으로 대체된 경우, 이유를 한 번 알려 준다.
+    final fallbackReason = ViewerDiagnostics.takeXlsxFallbackReason();
+    if (fallbackReason != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        duration: const Duration(seconds: 12),
+        content: Text('표 화면으로 열지 못해 이미지 화면으로 표시합니다.\n사유: $fallbackReason'),
+      ));
+    }
     try {
       final tmp = await getTemporaryDirectory();
       final st = File(widget.filePath).statSync();

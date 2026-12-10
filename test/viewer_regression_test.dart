@@ -74,4 +74,14 @@ void main() {
     // 실패했을 때만 ODS(LibreOffice) 대체 경로가 있어야 한다.
     expect(block, contains('catch'));
   });
+
+  test('엑셀 표 파싱 실패로 이미지 화면으로 대체될 때 이유를 알려 준다', () {
+    final n = File(
+            'lib/features/viewer/presentation/providers/document_viewer_notifier.dart')
+        .readAsStringSync();
+    final v = File('lib/features/viewer/presentation/screens/viewer_screen.dart')
+        .readAsStringSync();
+    expect(n, contains('ViewerDiagnostics.recordXlsxFallback'));
+    expect(v, contains('ViewerDiagnostics.takeXlsxFallbackReason'));
+  });
 }

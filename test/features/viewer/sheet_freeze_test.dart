@@ -33,8 +33,12 @@ void main() {
     await tester.tap(find.text('위 1행 고정'));
     await tester.pumpAndSettle();
     expect(find.text('위 2행 고정'), findsOneWidget); // 2행(제목 줄)까지 고정 가능
-    await tester.tap(find.text('첫 열 고정'));
+    await tester.tap(find.text('열 고정'));
     await tester.pumpAndSettle();
+    expect(find.text('왼쪽 1열 고정'), findsOneWidget);
+    await tester.tap(find.text('왼쪽 1열 고정'));
+    await tester.pumpAndSettle();
+    expect(find.text('왼쪽 2열 고정'), findsOneWidget); // 2열까지 고정 가능
     expect(tester.takeException(), isNull);
 
     // 아래로 많이 스크롤해도 고정된 첫 행(제목0)은 계속 보인다.
@@ -44,8 +48,28 @@ void main() {
     expect(tester.takeException(), isNull);
 
     await tester.tap(find.text('위 2행 고정'));
-    await tester.tap(find.text('첫 열 고정'));
+    await tester.tap(find.text('왼쪽 2열 고정'));
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('필터를 걸면 맞는 행만 남고, 해제하면 돌아온다', (tester) async {
+    tester.view.physicalSize = const Size(800, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(_host());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('필터·정렬'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'r5c0');
+    await tester.tap(find.text('적용'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('필터·정렬 ('), findsOneWidget);
+    expect(find.text('r5c0'), findsOneWidget);
+    expect(find.text('r6c0'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

@@ -2,6 +2,7 @@ import 'package:fadocx/features/viewer/domain/sheet_layout.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  filterSortAndCsvTests();
   group('열 폭 계산', () {
     test('파일 폭이 있으면 그대로, 0은 숨김, 음수는 추정', () {
       final w = resolveColumnWidths(
@@ -104,6 +105,66 @@ void main() {
         fontSize: 12,
       );
       expect(s.containsKey(0), isFalse);
+    });
+  });
+}
+
+void filterSortAndCsvTests() {
+  group('필터·정렬', () {
+    final rows = [
+      ['구분', '면적'],
+      ['A', '1,200'],
+      ['B', '35'],
+      ['C', ''],
+      ['D', '8.5'],
+      ['a2', 'x'],
+    ];
+
+    test('조건이 없으면 시작 행부터 전부', () {
+      expect(filterSortRows(rows: rows, startRow: 1), [1, 2, 3, 4, 5]);
+    });
+
+    test('필터: 대소문자 무시, 맞는 행만', () {
+      expect(
+          filterSortRows(rows: rows, startRow: 1, filterCol: 0, filterText: 'a'),
+          [1, 5]);
+    });
+
+    test('숫자 오름차순: 숫자 크기순 → 글자 → 빈 칸은 맨 뒤', () {
+      final r = filterSortRows(rows: rows, startRow: 1, sortCol: 1);
+      expect(r, [4, 2, 1, 5, 3]); // 8.5, 35, 1200, x, (빈칸)
+    });
+
+    test('내림차순에서도 빈 칸은 맨 뒤', () {
+      final r = filterSortRows(
+          rows: rows, startRow: 1, sortCol: 1, ascending: false);
+      expect(r.last, 3);
+      expect(r.first, 5);
+    });
+
+    test('고정한 제목 행(startRow 앞)은 정렬 대상이 아니다', () {
+      final r = filterSortRows(rows: rows, startRow: 2, sortCol: 1);
+      expect(r.contains(0), isFalse);
+      expect(r.contains(1), isFalse);
+    });
+  });
+
+  group('CSV', () {
+    test('쉼표·따옴표·줄바꿈을 올바르게 감싼다', () {
+      final csv = rowsToCsv([
+        ['a,b', 'say "hi"', 'x\ny'],
+        ['1', '', '3'],
+      ]);
+      expect(csv.startsWith('﻿'), isTrue);
+      expect(csv, contains('"a,b","say ""hi""","x\ny"\r\n'));
+      expect(csv, contains('1,,3\r\n'));
+    });
+
+    test('숨김 열은 제외', () {
+      final csv = rowsToCsv([
+        ['a', 'b', 'c'],
+      ], hiddenCols: {1});
+      expect(csv, contains('a,c\r\n'));
     });
   });
 }

@@ -183,3 +183,91 @@ Map<int, int> rowSpans(
   }
   return spans;
 }
+
+// ── 필터 · 정렬 · CSV 내보내기 (화면과 분리한 순수 함수) ─────────────────
+
+/// 칸 글자를 숫자로 읽을 수 있으면 숫자, 아니면 null (쉼표·% 허용).
+double? parseCellNumber(String text) {
+  final t = text.trim().replaceAll(',', '').replaceAll('%', '');
+  if (t.isEmpty) return null;
+  return double.tryParse(t);
+}
+
+/// 표에서 [startRow] 이후의 행 중 필터에 맞는 행 번호를 정렬해서 돌려준다.
+///
+/// - [filterCol]의 글자에 [filterText]가 들어 있는 행만 남긴다(대소문자 무시, 빈 필터는 전체).
+/// - [sortCol]이 있으면 그 열로 정렬한다. 숫자는 숫자끼리 크기순, 글자는 가나다순,
+///   숫자가 글자보다 앞, 빈 칸은 항상 맨 뒤. 같은 값은 원래 순서를 유지한다(안정 정렬).
+List<int> filterSortRows({
+  required List<List<String>> rows,
+  required int startRow,
+  int? filterCol,
+  String filterText = '',
+  int? sortCol,
+  bool ascending = true,
+}) {
+  final needle = filterText.trim().toLowerCase();
+  final out = <int>[];
+  for (var r = startRow; r < rows.length; r++) {
+    if (filterCol != null && needle.isNotEmpty) {
+      final row = rows[r];
+      final v = filterCol < row.length ? row[filterCol] : '';
+      if (!v.toLowerCase().contains(needle)) continue;
+    }
+    out.add(r);
+  }
+  if (sortCol == null) return out;
+
+  String cell(int r) {
+    final row = rows[r];
+    return sortCol < row.length ? row[sortCol] : '';
+  }
+
+  int cmp(int a, int b) {
+    final ta = cell(a), tb = cell(b);
+    final ea = ta.trim().isEmpty, eb = tb.trim().isEmpty;
+    if (ea || eb) {
+      if (ea && eb) return a.compareTo(b);
+      return ea ? 1 : -1; // 빈 칸은 방향과 관계없이 맨 뒤
+    }
+    final na = parseCellNumber(ta), nb = parseCellNumber(tb);
+    int c;
+    if (na != null && nb != null) {
+      c = na.compareTo(nb);
+    } else if (na != null) {
+      c = -1;
+    } else if (nb != null) {
+      c = 1;
+    } else {
+      c = ta.toLowerCase().compareTo(tb.toLowerCase());
+    }
+    if (c == 0) return a.compareTo(b);
+    return ascending ? c : -c;
+  }
+
+  out.sort(cmp);
+  return out;
+}
+
+/// 행들을 CSV 글자로 만든다. 쉼표·따옴표·줄바꿈이 든 칸은 따옴표로 감싼다.
+/// [hiddenCols]에 든 열은 뺀다. 엑셀에서 한글이 깨지지 않도록 맨 앞에 BOM을 붙인다.
+String rowsToCsv(List<List<String>> rows, {Set<int> hiddenCols = const {}}) {
+  String esc(String v) {
+    if (v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r')) {
+      return '"${v.replaceAll('"', '""')}"';
+    }
+    return v;
+  }
+
+  final b = StringBuffer('﻿');
+  for (final row in rows) {
+    final cells = <String>[];
+    for (var c = 0; c < row.length; c++) {
+      if (hiddenCols.contains(c)) continue;
+      cells.add(esc(row[c]));
+    }
+    b.write(cells.join(','));
+    b.write('\r\n');
+  }
+  return b.toString();
+}

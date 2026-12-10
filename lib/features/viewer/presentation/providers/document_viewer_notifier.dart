@@ -1,3 +1,4 @@
+import 'package:fadocx/features/viewer/domain/viewer_diagnostics.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logger/logger.dart';
 import 'package:fadocx/core/services/storage_service.dart';
@@ -90,6 +91,7 @@ class DocumentViewerNotifier extends Notifier<ParsedDocumentState> {
                 useNativeParsing: true);
           } catch (e) {
             log.w('엑셀 표 파싱 실패, LibreOffice 변환 화면으로 대체: $e');
+            ViewerDiagnostics.recordXlsxFallback(e);
             document = ParsedDocumentEntity(
               format: 'ODS',
               sheets: const [],
