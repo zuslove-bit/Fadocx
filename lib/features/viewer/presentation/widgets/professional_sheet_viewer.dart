@@ -534,8 +534,8 @@ class _ProfessionalSheetViewerState extends State<ProfessionalSheetViewer> {
         ),
       ),
     );
+    // 대화상자가 닫히는 애니메이션 동안 입력칸이 아직 쓰이므로 여기서 dispose하지 않는다(오류 방지).
     final text = input.text;
-    input.dispose();
     if (applied != true || !mounted) return;
     setState(() {
       _filterCol = text.trim().isEmpty ? null : col;
