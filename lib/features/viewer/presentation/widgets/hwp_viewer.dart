@@ -64,6 +64,9 @@ class _HwpViewerState extends State<HwpViewer> {
   bool _loadingText = false;
   // 읽기 모드: 쪽 모양 대신 글자만 뽑아 화면 폭에 맞춰 크게 보여 준다.
   bool _reading = false;
+  // 스크롤 위치로 직접 계산한 현재 쪽(1부터). 라이브러리의 쪽 번호가 스크롤을 따라가지 않는 경우를
+  // 대비해 쪽 표시는 이 값을 우선 쓴다. 쪽 크기가 비슷하다고 보고 전체 길이를 쪽 수로 나눠 구한다.
+  int? _scrollPage;
   double _readFont = 18;
   int _readStartPage = 0;
 
@@ -122,7 +125,7 @@ class _HwpViewerState extends State<HwpViewer> {
     try {
       final box = await Hive.openBox(_prefsBox);
       final pos = ViewerPosition(
-        page: _controller.currentPage + 1,
+        page: _visiblePage0 + 1,
         zoom: _controller.zoom,
       );
       await box.put(_posKey, pos.encode());
@@ -223,6 +226,26 @@ class _HwpViewerState extends State<HwpViewer> {
     if (page != null) await _controller.goToPage(page - 1);
   }
 
+  /// 지금 보고 있는 쪽(0부터). 스크롤 계산값이 있으면 그것을 우선한다.
+  int get _visiblePage0 => (_scrollPage ?? (_controller.currentPage + 1)) - 1;
+
+  bool _onScrollForPage(ScrollNotification n) {
+    final m = n.metrics;
+    if (m.axis != Axis.vertical || _pageCount < 1) return false;
+    final total = m.maxScrollExtent + m.viewportDimension;
+    if (total <= 0) return false;
+    int page;
+    if (m.pixels >= m.maxScrollExtent - 1) {
+      page = _pageCount; // 맨 아래에서는 항상 마지막 쪽
+    } else {
+      final line = m.pixels + m.viewportDimension * 0.25;
+      page = (line / (total / _pageCount)).floor() + 1;
+    }
+    page = page.clamp(1, _pageCount);
+    if (page != _scrollPage) setState(() => _scrollPage = page);
+    return false;
+  }
+
   Future<void> _enterReading() async {
     final texts = await _ensureTexts();
     if (!mounted) return;
@@ -232,14 +255,14 @@ class _HwpViewerState extends State<HwpViewer> {
       return;
     }
     setState(() {
-      _readStartPage = _controller.currentPage;
+      _readStartPage = _visiblePage0;
       _reading = true;
     });
   }
 
   Future<void> _exitReading(int page) async {
     setState(() => _reading = false);
-    if (page != _controller.currentPage) {
+    if (page != _visiblePage0) {
       await _controller.goToPage(page);
     }
   }
@@ -249,7 +272,7 @@ class _HwpViewerState extends State<HwpViewer> {
     if (doc == null) return;
     String text;
     try {
-      text = (await doc.extractText(page: _controller.currentPage)).trim();
+      text = (await doc.extractText(page: _visiblePage0)).trim();
     } catch (_) {
       text = '';
     }
@@ -261,7 +284,7 @@ class _HwpViewerState extends State<HwpViewer> {
     }
     await Clipboard.setData(ClipboardData(text: text));
     messenger.showSnackBar(SnackBar(
-        content: Text('${_controller.currentPage + 1}쪽 글자를 복사했습니다.')));
+        content: Text('${_visiblePage0 + 1}쪽 글자를 복사했습니다.')));
   }
 
   Future<void> _askPage() async {
@@ -327,7 +350,7 @@ class _HwpViewerState extends State<HwpViewer> {
                 listenable: _controller,
                 builder: (context, _) => TextButton(
                   onPressed: _pageCount > 0 ? _askPage : null,
-                  child: Text('${_controller.currentPage + 1} / $_pageCount'),
+                  child: Text('${_scrollPage ?? (_controller.currentPage + 1)} / $_pageCount'),
                 ),
               ),
             ],
@@ -374,9 +397,12 @@ class _HwpViewerState extends State<HwpViewer> {
                     child: GestureDetector(
                       behavior: HitTestBehavior.translucent,
                       onTap: widget.onTap,
-                      child: RhwpViewer(
-                        document: snapshot.data!,
-                        controller: _controller,
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: _onScrollForPage,
+                        child: RhwpViewer(
+                          document: snapshot.data!,
+                          controller: _controller,
+                        ),
                       ),
                     ),
                   );
