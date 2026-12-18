@@ -4,7 +4,8 @@ import android.app.Activity
 import android.util.Log
 import io.flutter.plugin.common.MethodChannel
 import org.apache.poi.ss.usermodel.Cell
-import org.apache.poi.ss.usermodel.DataFormatter
+import org.apache.poi.ss.usermodel.DateUtil
+import org.apache.poi.ss.usermodel.FormulaError
 import org.apache.poi.ss.usermodel.CellType
 import org.apache.poi.ss.usermodel.FormulaEvaluator
 import org.apache.poi.ss.usermodel.Sheet
@@ -116,16 +117,107 @@ class NativeDocumentParser(private val TAG: String) {
     // 병합 셀 정보 개수 상한(비정상 파일 방어)
     private val maxMergedRegions = 20_000
 
-    private fun cellText(cell: Cell, formatter: DataFormatter, evaluator: FormulaEvaluator): String {
+    // [작동원리] 칸의 글자를 만든다. POI의 DataFormatter는 안드로이드에 없는 java.awt.Color를
+    // 건드려 "NoClassDefFoundError: java/awt/Color"로 파싱이 통째로 실패했다. 그래서 DataFormatter를
+    // 쓰지 않고 숫자·날짜 서식을 직접 처리한다(표시 서식의 흔한 경우만: 일반, 소수·천 단위 쉼표,
+    // 퍼센트, 통화 기호, 날짜·시간). 알 수 없는 서식은 '일반' 숫자로 보여 준다.
+    private fun cellText(cell: Cell, evaluator: FormulaEvaluator): String {
         return try {
-            formatter.formatCellValue(cell, evaluator)
-        } catch (e: Exception) {
-            // 수식 계산에 실패하면(지원하지 않는 함수 등) 저장된 값을 그대로 보여 준다.
-            try {
-                formatter.formatCellValue(cell)
-            } catch (e2: Exception) {
-                ""
+            var type = cell.cellType
+            var num = 0.0
+            var str = ""
+            var bool = false
+            var errCode = 0
+            if (type == CellType.FORMULA) {
+                try {
+                    val v = evaluator.evaluate(cell)
+                    when (v.cellType) {
+                        CellType.NUMERIC -> { type = CellType.NUMERIC; num = v.numberValue }
+                        CellType.STRING -> { type = CellType.STRING; str = v.stringValue }
+                        CellType.BOOLEAN -> { type = CellType.BOOLEAN; bool = v.booleanValue }
+                        CellType.ERROR -> { type = CellType.ERROR; errCode = v.errorValue.toInt() }
+                        else -> type = CellType.BLANK
+                    }
+                } catch (e: Exception) {
+                    // 수식 계산에 실패하면(지원하지 않는 함수 등) 저장된 값을 그대로 보여 준다.
+                    when (cell.cachedFormulaResultType) {
+                        CellType.NUMERIC -> { type = CellType.NUMERIC; num = cell.numericCellValue }
+                        CellType.STRING -> { type = CellType.STRING; str = cell.stringCellValue }
+                        CellType.BOOLEAN -> { type = CellType.BOOLEAN; bool = cell.booleanCellValue }
+                        else -> type = CellType.BLANK
+                    }
+                }
+            } else {
+                when (type) {
+                    CellType.NUMERIC -> num = cell.numericCellValue
+                    CellType.STRING -> str = cell.stringCellValue
+                    CellType.BOOLEAN -> bool = cell.booleanCellValue
+                    CellType.ERROR -> errCode = cell.errorCellValue.toInt()
+                    else -> {}
+                }
             }
+            when (type) {
+                CellType.STRING -> str
+                CellType.BOOLEAN -> if (bool) "TRUE" else "FALSE"
+                CellType.ERROR -> try {
+                    FormulaError.forInt(errCode.toByte()).string
+                } catch (e: Exception) { "#ERR" }
+                CellType.NUMERIC -> {
+                    val style = cell.cellStyle
+                    formatNumber(num, style?.dataFormat?.toInt() ?: 0, style?.dataFormatString ?: "General")
+                }
+                else -> ""
+            }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    private fun generalNumber(v: Double): String {
+        if (v.isNaN() || v.isInfinite()) return v.toString()
+        if (v == Math.rint(v) && Math.abs(v) < 1e15) return v.toLong().toString()
+        return java.math.BigDecimal(v).round(java.math.MathContext(15)).stripTrailingZeros().toPlainString()
+    }
+
+    private fun formatNumber(v: Double, fmtIndex: Int, fmtRaw: String): String {
+        val fmt = fmtRaw.trim()
+        if (fmt.isEmpty() || fmt.equals("General", ignoreCase = true)) return generalNumber(v)
+        try {
+            if (DateUtil.isADateFormat(fmtIndex, fmt)) {
+                val date = DateUtil.getJavaDate(v) ?: return generalNumber(v)
+                val lower = fmt.lowercase()
+                val hasTime = lower.contains("h") || lower.contains("s")
+                val hasDate = lower.contains("y") || lower.contains("d")
+                val pattern = when {
+                    hasTime && hasDate -> "yyyy-MM-dd HH:mm"
+                    hasTime -> "HH:mm:ss"
+                    else -> "yyyy-MM-dd"
+                }
+                return java.text.SimpleDateFormat(pattern, java.util.Locale.KOREA).format(date)
+            }
+            // 양수 구역(첫 구역)만 쓴다. 음수는 DecimalFormat이 '-'를 붙여 준다.
+            var section = fmt.split(";")[0]
+            // [Red], [$₩-412] 같은 대괄호: 통화 기호만 남기고 나머지는 버린다.
+            section = Regex("\\[\\$([^\\]-]*)[^\\]]*\\]").replace(section) { it.groupValues[1] }
+            section = Regex("\\[[^\\]]*\\]").replace(section, "")
+            // _x(공백 칸), *x(채움) 제거, 역슬래시 글자는 그대로 남김
+            section = Regex("_.").replace(section, " ")
+            section = Regex("\\*.").replace(section, "")
+            section = section.replace("\\", "").replace("\"", "")
+            val first = section.indexOfFirst { it == '#' || it == '0' || it == '?' }
+            if (first < 0) return generalNumber(v)
+            var last = first
+            for (i in section.indices) {
+                val c = section[i]
+                if (i >= first && (c == '#' || c == '0' || c == '?' || c == ',' || c == '.' || c == '%')) last = i
+            }
+            val prefix = section.substring(0, first)
+            val core = section.substring(first, last + 1).replace('?', '#')
+            val suffix = section.substring(last + 1)
+            val out = java.text.DecimalFormat(core).format(v)
+            return prefix + out + suffix
+        } catch (e: Exception) {
+            return generalNumber(v)
         }
     }
 
@@ -139,7 +231,6 @@ class NativeDocumentParser(private val TAG: String) {
     private fun readSheet(
         sheet: Sheet,
         sheetIndex: Int,
-        formatter: DataFormatter,
         evaluator: FormulaEvaluator,
         rowLimit: Int,
         colLimit: Int
@@ -160,7 +251,7 @@ class NativeDocumentParser(private val TAG: String) {
             val cells = ArrayList<String>(cellCount)
             for (cellIndex in 0 until cellCount) {
                 val cell = row.getCell(cellIndex)
-                cells.add(if (cell == null) "" else cellText(cell, formatter, evaluator))
+                cells.add(if (cell == null) "" else cellText(cell, evaluator))
             }
             rows.add(cells)
         }
@@ -214,7 +305,6 @@ class NativeDocumentParser(private val TAG: String) {
         val workbook = WorkbookFactory.create(file, password)
         logStep("parseXLSX:after WorkbookFactory.create")
         val sheets = mutableListOf<Map<String, Any>>()
-        val formatter = DataFormatter()
         val evaluator = workbook.creationHelper.createFormulaEvaluator()
         val rowLimit = maxRows ?: Int.MAX_VALUE
         val colLimit = maxCols ?: Int.MAX_VALUE
@@ -222,7 +312,7 @@ class NativeDocumentParser(private val TAG: String) {
 
         try {
             for (sheetIndex in 0 until sheetLimit) {
-                sheets.add(readSheet(workbook.getSheetAt(sheetIndex), sheetIndex, formatter, evaluator, rowLimit, colLimit))
+                sheets.add(readSheet(workbook.getSheetAt(sheetIndex), sheetIndex, evaluator, rowLimit, colLimit))
             }
         } finally {
             workbook.close()
@@ -254,7 +344,6 @@ class NativeDocumentParser(private val TAG: String) {
         }
         logStep("parseXLS:after HSSFWorkbook")
         val sheets = mutableListOf<Map<String, Any>>()
-        val formatter = DataFormatter()
         val evaluator = workbook.creationHelper.createFormulaEvaluator()
         val rowLimit = maxRows ?: Int.MAX_VALUE
         val colLimit = maxCols ?: Int.MAX_VALUE
@@ -262,7 +351,7 @@ class NativeDocumentParser(private val TAG: String) {
 
         try {
             for (sheetIndex in 0 until sheetLimit) {
-                sheets.add(readSheet(workbook.getSheetAt(sheetIndex), sheetIndex, formatter, evaluator, rowLimit, colLimit))
+                sheets.add(readSheet(workbook.getSheetAt(sheetIndex), sheetIndex, evaluator, rowLimit, colLimit))
             }
         } finally {
             workbook.close()
