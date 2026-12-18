@@ -51,6 +51,7 @@ class MainActivity : FlutterActivity() {
     private val FILE_CHANNEL = "com.fadseclab.fadocx/file_intent"
     private val PDF_CHANNEL = "com.fadseclab.fadocx/pdf"
     private val LOKIT_CHANNEL = "com.fadseclab.fadocx/lokit"
+    private val OCR_CHANNEL = "com.fadseclab.fadocx/ocr"
     private val TAG = "Fadocx.DocumentParser"
     private var pendingFileIntent: String? = null
     private var intentFlutterEngine: FlutterEngine? = null
@@ -189,6 +190,30 @@ class MainActivity : FlutterActivity() {
                     }.start()
                     "getPageSize" -> getPageSize(call.argument("filePath"), call.argument("pageNumber") ?: 0, result)
                     else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, OCR_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method == "recognize") {
+                    val pixels = call.argument<ByteArray>("pixels")
+                    val width = call.argument<Int>("width")
+                    val height = call.argument<Int>("height")
+                    Thread {
+                        try {
+                            if (pixels == null || width == null || height == null) {
+                                runOnUiThread { result.error("OCR_ARGS", "missing args", null) }
+                            } else {
+                                val text = OcrHandler.recognize(pixels, width, height)
+                                runOnUiThread { result.success(text) }
+                            }
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "OCR failed", e)
+                            runOnUiThread { result.error("OCR_ERROR", "${e.javaClass.simpleName}: ${e.message}", null) }
+                        }
+                    }.start()
+                } else {
+                    result.notImplemented()
                 }
             }
 

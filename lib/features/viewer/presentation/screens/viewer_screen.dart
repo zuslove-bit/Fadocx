@@ -22,6 +22,7 @@ import 'package:video_player/video_player.dart';
 import 'package:fadocx/features/viewer/presentation/widgets/document_viewer_factory.dart';
 import 'package:fadocx/features/viewer/presentation/widgets/lokit_document_viewer.dart';
 import 'package:fadocx/features/viewer/presentation/widgets/hwp_viewer.dart';
+import 'package:fadocx/features/viewer/presentation/widgets/ocr_flow.dart';
 import 'package:fadocx/features/viewer/presentation/providers/lokit_viewer_notifier.dart';
 import 'package:fadocx/features/viewer/data/services/lokit_service.dart';
 import 'package:fadocx/features/viewer/presentation/providers/document_viewer_notifier.dart';
@@ -2722,6 +2723,15 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
               icon: Icons.save_alt,
               label: 'PDF 저장',
               onTap: _savePdfCopy,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _buildTile(
+              icon: Icons.document_scanner_outlined,
+              label: '글자 인식',
+              onTap: () => runOcrFlow(context,
+                  filePath: widget.filePath, currentPage: _currentPage),
             ),
           ),
         ],

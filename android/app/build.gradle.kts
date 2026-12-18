@@ -122,6 +122,9 @@ android {
 
 dependencies {
     // Apache POI for native document parsing (XLSX, XLS, CSV, DOC)
+    // 스캔 문서 글자 인식(한글 모델 내장, 인터넷 불필요)
+    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+
     implementation("org.apache.poi:poi:5.2.3")
     implementation("org.apache.poi:poi-ooxml:5.2.3") {
         exclude(group = "org.apache.poi", module = "poi-ooxml-lite")

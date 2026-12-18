@@ -99,4 +99,18 @@ void main() {
         .readAsStringSync();
     expect(r, contains('if (password == null) await cacheParsing'));
   });
+
+  test('글자 인식(OCR): 인터넷 권한 없이 내장 모델을 쓰고, 화면에 연결되어 있다', () {
+    final g = File('android/app/build.gradle.kts').existsSync()
+        ? File('android/app/build.gradle.kts').readAsStringSync()
+        : File('android/app/build.gradle').readAsStringSync();
+    // 내장(bundled) 모델: com.google.mlkit (Play 서비스 다운로드 방식인 com.google.android.gms가 아님)
+    expect(g, contains('com.google.mlkit:text-recognition-korean'));
+    expect(g, isNot(contains('play-services-mlkit-text-recognition')));
+    final v = File('lib/features/viewer/presentation/screens/viewer_screen.dart')
+        .readAsStringSync();
+    expect(v, contains('runOcrFlow'));
+    final m = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+    expect(m, contains('android.permission.INTERNET" tools:node="remove"'));
+  });
 }
