@@ -3070,6 +3070,43 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                 ),
               ),
               const SizedBox(height: 32),
+              if (state.needsPassword) ...[
+                ElevatedButton.icon(
+                  onPressed: () async {
+                    final input = TextEditingController();
+                    final pw = await showDialog<String>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('암호 입력'),
+                        content: TextField(
+                          controller: input,
+                          autofocus: true,
+                          obscureText: true,
+                          decoration: const InputDecoration(
+                              hintText: '문서 암호', border: OutlineInputBorder()),
+                          onSubmitted: (v) => Navigator.pop(ctx, v),
+                        ),
+                        actions: [
+                          TextButton(
+                              onPressed: () => Navigator.pop(ctx),
+                              child: const Text('취소')),
+                          TextButton(
+                              onPressed: () => Navigator.pop(ctx, input.text),
+                              child: const Text('열기')),
+                        ],
+                      ),
+                    );
+                    if (pw != null && pw.isNotEmpty) {
+                      await ref
+                          .read(documentViewerProvider.notifier)
+                          .loadWithPassword(pw);
+                    }
+                  },
+                  icon: const Icon(Icons.lock_open),
+                  label: const Text('암호 입력'),
+                ),
+                const SizedBox(height: 8),
+              ] else
               ElevatedButton.icon(
                 onPressed: () {
                   ref

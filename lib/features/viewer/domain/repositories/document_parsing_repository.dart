@@ -16,6 +16,7 @@ abstract class DocumentParsingRepository {
   Future<ParsedDocumentEntity> parseXLSX(
     String filePath, {
     bool useNativeParsing = false,
+    String? password,
   });
 
   /// Parse CSV file

@@ -84,4 +84,19 @@ void main() {
     expect(n, contains('ViewerDiagnostics.recordXlsxFallback'));
     expect(v, contains('ViewerDiagnostics.takeXlsxFallbackReason'));
   });
+
+  test('암호 걸린 엑셀: 암호 오류 코드가 이미지 대체 없이 암호 입력으로 이어진다', () {
+    final k = File('android/app/src/main/kotlin/com/fadseclab/fadocx/NativeDocumentParser.kt')
+        .readAsStringSync();
+    final n = File(
+            'lib/features/viewer/presentation/providers/document_viewer_notifier.dart')
+        .readAsStringSync();
+    expect(k, contains('PASSWORD_REQUIRED'));
+    expect(n, contains("e.code == 'PASSWORD_REQUIRED'"));
+    expect(n, contains('loadWithPassword'));
+    // 암호로 연 문서는 캐시에 풀린 내용을 남기지 않는다.
+    final r = File('lib/features/viewer/data/repositories/document_parsing_repository_impl.dart')
+        .readAsStringSync();
+    expect(r, contains('if (password == null) await cacheParsing'));
+  });
 }

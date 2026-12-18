@@ -1,3 +1,4 @@
+import 'package:fadocx/features/viewer/data/services/platform_channel_service.dart';
 import 'package:fadocx/features/viewer/domain/viewer_diagnostics.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logger/logger.dart';
@@ -14,11 +15,15 @@ class ParsedDocumentState {
   final String? error;
   final String? parsingStatus;
 
+  /// 암호가 걸린(또는 암호가 틀린) 엑셀이라 암호를 입력받아야 하는 상태.
+  final bool needsPassword;
+
   const ParsedDocumentState({
     this.document,
     this.isLoading = false,
     this.error,
     this.parsingStatus,
+    this.needsPassword = false,
   });
 
   /// Convenience getters
@@ -30,12 +35,14 @@ class ParsedDocumentState {
     bool? isLoading,
     String? error,
     String? parsingStatus,
+    bool? needsPassword,
   }) {
     return ParsedDocumentState(
       document: document ?? this.document,
       isLoading: isLoading ?? this.isLoading,
       error: error,
       parsingStatus: parsingStatus,
+      needsPassword: needsPassword ?? false,
     );
   }
 }
@@ -44,6 +51,7 @@ class ParsedDocumentState {
 class DocumentViewerNotifier extends Notifier<ParsedDocumentState> {
   String _filePath = '';
   String _fileName = '';
+  String? _password; // 암호 입력으로 다시 열 때만 값이 있다(저장하지 않음).
 
   @override
   ParsedDocumentState build() {
@@ -54,7 +62,18 @@ class DocumentViewerNotifier extends Notifier<ParsedDocumentState> {
   Future<void> initializeAndLoad(String filePath, String fileName) async {
     _filePath = filePath;
     _fileName = fileName;
+    _password = null;
     await loadDocument();
+  }
+
+  /// 입력받은 암호로 다시 연다. 암호는 이번 열기에만 쓰고 바로 지운다.
+  Future<void> loadWithPassword(String password) async {
+    _password = password;
+    try {
+      await loadDocument();
+    } finally {
+      _password = null;
+    }
   }
 
   /// Load and parse the document
@@ -88,7 +107,19 @@ class DocumentViewerNotifier extends Notifier<ParsedDocumentState> {
           // LibreOffice 변환(이미지 PDF) 경로(ODS 스텁)로 대신 연다.
           try {
             document = await repository.parseXLSX(_filePath,
-                useNativeParsing: true);
+                useNativeParsing: true, password: _password);
+          } on PlatformChannelException catch (e) {
+            // 암호 문제는 이미지 화면으로 대체하지 않고 암호를 묻는다.
+            if (e.code == 'PASSWORD_REQUIRED') rethrow;
+            log.w('엑셀 표 파싱 실패, LibreOffice 변환 화면으로 대체: $e');
+            ViewerDiagnostics.recordXlsxFallback(e);
+            document = ParsedDocumentEntity(
+              format: 'ODS',
+              sheets: const [],
+              sheetCount: 0,
+              parsedAt: DateTime.now(),
+              sourceFilePath: _filePath,
+            );
           } catch (e) {
             log.w('엑셀 표 파싱 실패, LibreOffice 변환 화면으로 대체: $e');
             ViewerDiagnostics.recordXlsxFallback(e);
@@ -285,6 +316,19 @@ class DocumentViewerNotifier extends Notifier<ParsedDocumentState> {
         }
       } catch (e) {
         log.w('Failed to cache document: $e');
+      }
+    } on PlatformChannelException catch (e) {
+      if (e.code == 'PASSWORD_REQUIRED') {
+        state = state.copyWith(
+          isLoading: false,
+          error: _password == null
+              ? '암호가 걸린 문서입니다. 암호를 입력해 주세요.'
+              : '암호가 맞지 않습니다. 다시 입력해 주세요.',
+          needsPassword: true,
+        );
+      } else {
+        log.e('Error loading document: $e');
+        state = state.copyWith(isLoading: false, error: e.toString());
       }
     } catch (e, st) {
       log.e('Error loading document: $e', error: e, stackTrace: st);

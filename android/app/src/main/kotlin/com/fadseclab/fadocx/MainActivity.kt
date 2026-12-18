@@ -79,6 +79,8 @@ class MainActivity : FlutterActivity() {
                                 val maxRows = call.argument<Int>("maxRows")
                                 val maxCols = call.argument<Int>("maxCols")
                                 val maxSheets = call.argument<Int>("maxSheets")
+                                // 암호 걸린 엑셀용(없으면 null). 파서가 한 번 쓰고 비운다.
+                                NativeDocumentParser.nextPassword = call.argument<String>("password")
 
                                 Log.i(TAG, "parseDocument invoked format=$format path=$filePath")
                                 logClassProbe("com.fadseclab.fadocx.NativeDocumentParser")

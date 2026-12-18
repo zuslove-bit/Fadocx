@@ -30,7 +30,8 @@ abstract class PlatformChannelService {
   /// Supports: XLSX, XLS, CSV, DOCX, ODS, JSON, and more
   /// Returns parsed sheets as `Map<String, dynamic>`
   /// Throws PlatformChannelException on platform errors
-  Future<Map<String, dynamic>> parseDocumentNative(String filePath, String format);
+  Future<Map<String, dynamic>> parseDocumentNative(String filePath, String format,
+      {String? password});
 
   /// Check if native Excel parsing is available on this platform
   Future<bool> isNativeParsingAvailable();
@@ -58,13 +59,18 @@ class MethodChannelService implements PlatformChannelService {
   }
 
   @override
-  Future<Map<String, dynamic>> parseDocumentNative(String filePath, String format) async {
+  Future<Map<String, dynamic>> parseDocumentNative(String filePath, String format,
+      {String? password}) async {
     try {
       log.i('Calling native parser for: $filePath (format: $format)');
       
       final result = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'parseDocument',
-        {'filePath': filePath, 'format': format},
+        {
+          'filePath': filePath,
+          'format': format,
+          if (password != null) 'password': password,
+        },
       );
 
       if (result == null) {

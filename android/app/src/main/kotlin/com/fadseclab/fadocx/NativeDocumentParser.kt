@@ -10,6 +10,8 @@ import org.apache.poi.ss.usermodel.FormulaEvaluator
 import org.apache.poi.ss.usermodel.Sheet
 import org.apache.poi.ss.usermodel.WorkbookFactory
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
+import org.apache.poi.hssf.record.crypto.Biff8EncryptionKey
+import org.apache.poi.EncryptedDocumentException
 import org.apache.poi.hwpf.HWPFDocument
 import org.apache.poi.hwpf.extractor.WordExtractor
 import org.apache.poi.xwpf.usermodel.BodyElementType
@@ -28,6 +30,13 @@ import java.io.PrintWriter
 import java.io.StringWriter
 
 class NativeDocumentParser(private val TAG: String) {
+    companion object {
+        // 암호 걸린 엑셀을 열 때 Dart에서 받은 암호. 한 번 쓰면 비운다(메모리에 오래 두지 않기 위해).
+        @Volatile
+        @JvmStatic
+        var nextPassword: String? = null
+    }
+
 
     private fun logStep(step: String) {
         Log.i(TAG, "POI step: $step")
@@ -88,6 +97,10 @@ class NativeDocumentParser(private val TAG: String) {
             val duration = System.currentTimeMillis() - startTime
             Log.i(TAG, "Parse completed in ${duration}ms")
             activity.runOnUiThread { result.success(parsedData) }
+        } catch (e: EncryptedDocumentException) {
+            // 암호가 없거나 틀린 경우: 화면에서 암호를 물어볼 수 있게 별도 코드로 알린다.
+            Log.w(TAG, "Encrypted document: ${e.message}")
+            activity.runOnUiThread { result.error("PASSWORD_REQUIRED", e.message ?: "encrypted", null) }
         } catch (e: Exception) {
             Log.e(TAG, "Parse error", e)
             logCauseChain("Parse error", e)
@@ -196,7 +209,9 @@ class NativeDocumentParser(private val TAG: String) {
         probeClass("org.apache.poi.util.IOUtils")
         val file = File(filePath)
         logStep("parseXLSX:before WorkbookFactory.create")
-        val workbook = WorkbookFactory.create(file)
+        val password = nextPassword
+        nextPassword = null
+        val workbook = WorkbookFactory.create(file, password)
         logStep("parseXLSX:after WorkbookFactory.create")
         val sheets = mutableListOf<Map<String, Any>>()
         val formatter = DataFormatter()
@@ -228,7 +243,15 @@ class NativeDocumentParser(private val TAG: String) {
         val file = File(filePath)
         val fileInputStream = FileInputStream(file)
         logStep("parseXLS:before HSSFWorkbook")
-        val workbook = HSSFWorkbook(fileInputStream)
+        val password = nextPassword
+        nextPassword = null
+        // 구형(.xls) 암호는 POI가 현재 스레드의 암호 값을 읽는다.
+        Biff8EncryptionKey.setCurrentUserPassword(password)
+        val workbook = try {
+            HSSFWorkbook(fileInputStream)
+        } finally {
+            Biff8EncryptionKey.setCurrentUserPassword(null)
+        }
         logStep("parseXLS:after HSSFWorkbook")
         val sheets = mutableListOf<Map<String, Any>>()
         val formatter = DataFormatter()

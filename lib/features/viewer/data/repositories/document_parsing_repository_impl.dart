@@ -154,9 +154,10 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
   Future<ParsedDocumentEntity> parseXLSX(
     String filePath, {
     bool useNativeParsing = false,
+    String? password,
   }) async {
-    // Check cache first (skip if format is UNKNOWN or invalid)
-    final cached = await getCachedParsing(filePath);
+    // 암호로 연 문서는 풀린 내용이 캐시에 남지 않도록 캐시를 읽지도 쓰지도 않는다.
+    final cached = password != null ? null : await getCachedParsing(filePath);
     if (cached != null && cached.format != 'UNKNOWN') {
       log.i('Using cached XLSX: $filePath (format: ${cached.format})');
       return cached;
@@ -171,7 +172,8 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
     try {
       log.d('Calling native parser channel for $format...');
       final nativeResult =
-          await _platformChannel.parseDocumentNative(filePath, format);
+          await _platformChannel.parseDocumentNative(filePath, format,
+              password: password);
 
       log.d(
           'Native parser returned: sheets=${nativeResult['sheetCount']}, format=${nativeResult['format']}');
@@ -179,7 +181,7 @@ class DocumentParsingRepositoryImpl implements DocumentParsingRepository {
       final result = _toParsedEntity(nativeResult, format: format);
 
       log.i('Successfully parsed $format: ${result.sheets.length} sheets');
-      await cacheParsing(filePath, result);
+      if (password == null) await cacheParsing(filePath, result);
       return result;
     } catch (e, st) {
       log.e('NATIVE PARSING FAILED for $format: $e', error: e, stackTrace: st);
