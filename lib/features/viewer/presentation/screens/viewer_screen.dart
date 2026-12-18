@@ -225,7 +225,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
   late GlobalKey<State<TextDocumentViewer>> _textViewerKey;
   late GlobalKey<State<LOKitDocumentViewer>> _lokitViewerKey;
   late GlobalKey<MediaViewerState> _mediaViewerKey;
-  late GlobalKey _sheetViewerKey;
+  final SheetNavigator _sheetNav = SheetNavigator();
   static const double _kDragCloseThreshold = 100.0;
 
   bool _isPdfDocument() {
@@ -410,7 +410,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                       final r = _sheetSearchResults[i];
                       return InkWell(
                         onTap: () {
-                          _jumpToSheetCell(r['row'] as int, r['col'] as int);
+                          _jumpToSheetCell(r['sheet'] as int, r['row'] as int, r['col'] as int);
                         },
                         child: Container(
                           padding: const EdgeInsets.symmetric(
@@ -419,7 +419,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                  '${_colLabel(r['col'] as int)}${(r['row'] as int) + 1}',
+                                  '${(ref.read(documentViewerProvider).document?.sheetCount ?? 1) > 1 ? '${r['sheetName']} ' : ''}${_colLabel(r['col'] as int)}${(r['row'] as int) + 1}',
                                   style: Theme.of(context)
                                       .textTheme
                                       .bodySmall
@@ -466,7 +466,13 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
         for (var ci = 0; ci < sheet.rows[ri].length; ci++) {
           final cell = sheet.rows[ri][ci];
           if (cell.toLowerCase().contains(q)) {
-            results.add({'row': ri, 'col': ci, 'value': cell});
+            results.add({
+              'sheet': si,
+              'sheetName': sheet.name,
+              'row': ri,
+              'col': ci,
+              'value': cell,
+            });
             if (results.length >= 30) break;
           }
         }
@@ -477,11 +483,8 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
     setState(() => _sheetSearchResults = results);
   }
 
-  void _jumpToSheetCell(int row, int col) {
-    final viewer = _sheetViewerKey.currentState as dynamic;
-    if (viewer != null && viewer.scrollToCell != null) {
-      viewer.scrollToCell(row, col);
-    }
+  void _jumpToSheetCell(int sheet, int row, int col) {
+    _sheetNav.goTo(sheet, row, col);
     if (_sidebarOpen) _closeSidebar();
     final l10n = _l10n;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -492,7 +495,17 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
     );
   }
 
-  String _colLabel(int col) => String.fromCharCode(65 + (col % 26));
+  /// 열 번호를 엑셀 글자(A..Z, AA..)로 바꾼다.
+  String _colLabel(int col) {
+    var n = col + 1;
+    final b = StringBuffer();
+    while (n > 0) {
+      final m = (n - 1) % 26;
+      b.write(String.fromCharCode(65 + m));
+      n = (n - 1) ~/ 26;
+    }
+    return b.toString().split('').reversed.join();
+  }
 
   void _toggleControls() {
     final willBeVisible = !_controlsVisible;
@@ -694,7 +707,6 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
     _textViewerKey = GlobalKey<State<TextDocumentViewer>>();
     _lokitViewerKey = GlobalKey<State<LOKitDocumentViewer>>();
     _mediaViewerKey = GlobalKey<MediaViewerState>();
-    _sheetViewerKey = GlobalKey();
     _menuController = AnimationController(
       duration: const Duration(milliseconds: 300),
       vsync: this,
@@ -1212,7 +1224,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
           _sheetCellValue = value;
         });
       },
-      sheetViewerKey: _sheetViewerKey,
+      sheetNavigator: _sheetNav,
       sheetZoom: _sheetZoom,
       onSheetZoomChanged: (z) {
         if ((z - _sheetZoom).abs() > 0.001) setState(() => _sheetZoom = z);
@@ -2286,10 +2298,29 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                             ),
                           const SizedBox(width: 8),
                           Expanded(
-                            child: Text(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _sheetCellValue.isEmpty
+                                  ? null
+                                  : () => showDialog<void>(
+                                        context: context,
+                                        builder: (ctx) => AlertDialog(
+                                          title: Text(_sheetCellRef ?? ''),
+                                          content: SingleChildScrollView(
+                                              child: SelectableText(
+                                                  _sheetCellValue)),
+                                          actions: [
+                                            TextButton(
+                                                onPressed: () =>
+                                                    Navigator.pop(ctx),
+                                                child: const Text('닫기')),
+                                          ],
+                                        ),
+                                      ),
+                              child: Text(
                               _sheetCellValue.isEmpty
                                   ? l10n.viewerTapCellToSeeValue
-                                  : _sheetCellValue,
+                                  : _sheetCellValue.replaceAll('\n', ' '),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: Theme.of(context)
@@ -2300,6 +2331,7 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen>
                                         ? Theme.of(context).colorScheme.outline
                                         : null,
                                   ),
+                            ),
                             ),
                           ),
                           if (_sheetCellValue.isNotEmpty)

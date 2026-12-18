@@ -62,6 +62,10 @@ class _HwpViewerState extends State<HwpViewer> {
   // ── 검색 ────────────────────────────────────────────
   List<String>? _pageTexts; // 0번째가 1쪽. 처음 검색할 때 한 번만 추출한다.
   bool _loadingText = false;
+  // 읽기 모드: 쪽 모양 대신 글자만 뽑아 화면 폭에 맞춰 크게 보여 준다.
+  bool _reading = false;
+  double _readFont = 18;
+  int _readStartPage = 0;
 
   @override
   void initState() {
@@ -219,6 +223,27 @@ class _HwpViewerState extends State<HwpViewer> {
     if (page != null) await _controller.goToPage(page - 1);
   }
 
+  Future<void> _enterReading() async {
+    final texts = await _ensureTexts();
+    if (!mounted) return;
+    if (texts.every((t) => t.trim().isEmpty)) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('글자를 뽑을 수 없는 문서입니다(그림·스캔 문서 등).')));
+      return;
+    }
+    setState(() {
+      _readStartPage = _controller.currentPage;
+      _reading = true;
+    });
+  }
+
+  Future<void> _exitReading(int page) async {
+    setState(() => _reading = false);
+    if (page != _controller.currentPage) {
+      await _controller.goToPage(page);
+    }
+  }
+
   Future<void> _copyCurrentPage() async {
     final doc = _document;
     if (doc == null) return;
@@ -296,6 +321,7 @@ class _HwpViewerState extends State<HwpViewer> {
                           child: CircularProgressIndicator(strokeWidth: 2)),
                     )
                   : btn(Icons.search, '문서 안 검색', _openSearch),
+              btn(Icons.chrome_reader_mode_outlined, '읽기 모드', _enterReading),
               btn(Icons.copy_all_outlined, '현재 쪽 글자 복사', _copyCurrentPage),
               ListenableBuilder(
                 listenable: _controller,
@@ -358,6 +384,16 @@ class _HwpViewerState extends State<HwpViewer> {
               ),
             ),
             _overlayButtons(),
+            if (_reading && _pageTexts != null)
+              Positioned.fill(
+                child: _HwpReadingView(
+                  pageTexts: _pageTexts!,
+                  startPage: _readStartPage,
+                  fontSize: _readFont,
+                  onFontChanged: (v) => setState(() => _readFont = v),
+                  onClose: _exitReading,
+                ),
+              ),
           ],
         );
       },
@@ -435,6 +471,107 @@ class _HwpSearchSheetState extends State<_HwpSearchSheet> {
                     leading: Text('${m.page}쪽'),
                     title: Text(m.snippet, maxLines: 2, overflow: TextOverflow.ellipsis),
                     onTap: () => Navigator.pop(context, m.page),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+
+/// 읽기 모드: 쪽마다 뽑아 둔 글자를 큰 글씨로 보여 준다. 좌우로 쓸어 쪽을 넘기고, 글자 크기를 바꿀 수 있다.
+/// 닫으면 지금 보던 쪽으로 원래 화면이 이동한다.
+class _HwpReadingView extends StatefulWidget {
+  const _HwpReadingView({
+    required this.pageTexts,
+    required this.startPage,
+    required this.fontSize,
+    required this.onFontChanged,
+    required this.onClose,
+  });
+
+  final List<String> pageTexts;
+  final int startPage; // 0부터
+  final double fontSize;
+  final ValueChanged<double> onFontChanged;
+  final ValueChanged<int> onClose;
+
+  @override
+  State<_HwpReadingView> createState() => _HwpReadingViewState();
+}
+
+class _HwpReadingViewState extends State<_HwpReadingView> {
+  late final PageController _pages;
+  late int _page;
+
+  @override
+  void initState() {
+    super.initState();
+    _page = widget.startPage.clamp(0, widget.pageTexts.length - 1);
+    _pages = PageController(initialPage: _page);
+  }
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.surface,
+      child: SafeArea(
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  tooltip: '원래 화면으로',
+                  icon: const Icon(Icons.close),
+                  onPressed: () => widget.onClose(_page),
+                ),
+                Text('읽기 모드  ${_page + 1} / ${widget.pageTexts.length}'),
+                const Spacer(),
+                IconButton(
+                  tooltip: '글자 작게',
+                  icon: const Icon(Icons.text_decrease),
+                  onPressed: widget.fontSize > 12
+                      ? () => widget.onFontChanged(widget.fontSize - 2)
+                      : null,
+                ),
+                IconButton(
+                  tooltip: '글자 크게',
+                  icon: const Icon(Icons.text_increase),
+                  onPressed: widget.fontSize < 36
+                      ? () => widget.onFontChanged(widget.fontSize + 2)
+                      : null,
+                ),
+              ],
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: PageView.builder(
+                controller: _pages,
+                itemCount: widget.pageTexts.length,
+                onPageChanged: (i) => setState(() => _page = i),
+                itemBuilder: (ctx, i) {
+                  final t = widget.pageTexts[i].trim();
+                  return SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 96),
+                    child: SelectableText(
+                      t.isEmpty ? '(이 쪽에는 글자가 없습니다)' : t,
+                      style: TextStyle(
+                        fontSize: widget.fontSize,
+                        height: 1.6,
+                        color: t.isEmpty ? scheme.outline : null,
+                      ),
+                    ),
                   );
                 },
               ),

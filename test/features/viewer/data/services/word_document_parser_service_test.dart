@@ -59,7 +59,7 @@ void main() {
           await Directory.systemTemp.createTemp('fadocx_rtf_test');
       final file = File('${directory.path}/sample.rtf');
       await file.writeAsString(
-        r'{\rtf1\ansi Plain \b Bold\b0\par Second\tabLine\par}',
+        r'{\rtf1\ansi Plain \b Bold\b0\par Second\tab Line\par}',
       );
 
       addTearDown(() async {
