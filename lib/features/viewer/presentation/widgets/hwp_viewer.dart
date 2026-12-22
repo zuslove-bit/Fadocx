@@ -9,6 +9,7 @@ import 'package:fadocx/features/viewer/domain/viewer_position.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rhwp/flutter_rhwp.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:logger/logger.dart';
 
@@ -402,6 +403,7 @@ class _HwpViewerState extends State<HwpViewer> {
                         child: RhwpViewer(
                           document: snapshot.data!,
                           controller: _controller,
+                          svgBuilder: hwpSvgBuilder,
                         ),
                       ),
                     ),
@@ -607,4 +609,24 @@ class _HwpReadingViewState extends State<_HwpReadingView> {
       ),
     );
   }
+}
+
+
+/// 표 칸 안 글자 잘림 방지용 SVG 가공.
+///
+/// 한글 문서 렌더러는 표 칸마다 "칸 크기만큼만 보이게" 하는 자르기 영역(clip-path)을 둔다.
+/// 그런데 휴대폰에는 문서가 쓴 글꼴이 없어 대체 글꼴로 그려지고, 글자 폭이 달라져
+/// 칸 오른쪽 끝의 숫자·글자가 잘려 보였다(예: 35,735 → 35,73).
+/// 칸 자르기 영역만 제거해 글자가 끝까지 보이게 한다(본문 영역 자르기는 유지).
+String hwpRelaxCellClips(String svg) {
+  return svg.replaceAll(RegExp(r'\sclip-path="url\(#cell-clip-[^")]*\)"'), '');
+}
+
+/// RhwpViewer에 넘기는 쪽 그리기 함수: 가공한 SVG를 기본 방식 그대로 그린다.
+Widget hwpSvgBuilder(BuildContext context, String svg) {
+  return SvgPicture.string(
+    hwpRelaxCellClips(svg),
+    fit: BoxFit.contain,
+    clipBehavior: Clip.antiAlias,
+  );
 }

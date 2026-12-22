@@ -68,6 +68,8 @@ dependencies:
   # [작동원리] rhwp(Rust+WASM 기반 오픈소스 HWP 파서/렌더러)를 flutter_rust_bridge로
   # 감싼 플러그인. 빌드 시 Rust 툴체인이 필요하며(cargokit이 자동 컴파일),
   # 문서를 페이지별 SVG로 렌더링해 RhwpViewer 위젯으로 보여준다.
+  # 한글 쪽(SVG) 그리기 방식을 직접 지정하기 위해 필요(flutter_rhwp가 이미 사용하는 패키지).
+  flutter_svg: any
   flutter_rhwp:
     git:
       url: https://github.com/JAICHANGPARK/flutter_rhwp.git
