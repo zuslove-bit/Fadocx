@@ -68,6 +68,11 @@ class _HwpViewerState extends State<HwpViewer> {
   // 스크롤 위치로 직접 계산한 현재 쪽(1부터). 라이브러리의 쪽 번호가 스크롤을 따라가지 않는 경우를
   // 대비해 쪽 표시는 이 값을 우선 쓴다. 쪽 크기가 비슷하다고 보고 전체 길이를 쪽 수로 나눠 구한다.
   int? _scrollPage;
+  // 쪽 표시를 확실히 갱신하기 위한 보조 장치: 뷰어 안의 세로 스크롤을 직접 찾아 0.25초마다 읽는다.
+  // (스크롤 알림이 전달되지 않거나 라이브러리 쪽 번호가 멈추는 기기에서도 동작하도록)
+  final GlobalKey _viewerKey = GlobalKey();
+  ScrollableState? _vScroll;
+  Timer? _pagePoll;
   double _readFont = 18;
   int _readStartPage = 0;
 
@@ -76,6 +81,7 @@ class _HwpViewerState extends State<HwpViewer> {
     super.initState();
     _documentFuture = _open();
     _controller.addListener(_scheduleSave);
+    _pagePoll = Timer.periodic(const Duration(milliseconds: 250), (_) => _pollPage());
   }
 
   /// 파일을 읽어 rhwp 문서 객체로 변환한다.
@@ -170,6 +176,7 @@ class _HwpViewerState extends State<HwpViewer> {
 
   @override
   void dispose() {
+    _pagePoll?.cancel();
     _saveTimer?.cancel();
     if (_restored) unawaited(_savePosition());
     _controller.removeListener(_scheduleSave);
@@ -230,11 +237,11 @@ class _HwpViewerState extends State<HwpViewer> {
   /// 지금 보고 있는 쪽(0부터). 스크롤 계산값이 있으면 그것을 우선한다.
   int get _visiblePage0 => (_scrollPage ?? (_controller.currentPage + 1)) - 1;
 
-  bool _onScrollForPage(ScrollNotification n) {
-    final m = n.metrics;
-    if (m.axis != Axis.vertical || _pageCount < 1) return false;
+  /// 스크롤 위치(맨 위 = 1쪽, 맨 아래 = 마지막 쪽)로 현재 쪽을 계산한다.
+  int? _pageFromMetrics(ScrollMetrics m) {
+    if (m.axis != Axis.vertical || _pageCount < 1) return null;
     final total = m.maxScrollExtent + m.viewportDimension;
-    if (total <= 0) return false;
+    if (total <= 0) return null;
     int page;
     if (m.pixels >= m.maxScrollExtent - 1) {
       page = _pageCount; // 맨 아래에서는 항상 마지막 쪽
@@ -242,9 +249,52 @@ class _HwpViewerState extends State<HwpViewer> {
       final line = m.pixels + m.viewportDimension * 0.25;
       page = (line / (total / _pageCount)).floor() + 1;
     }
-    page = page.clamp(1, _pageCount);
-    if (page != _scrollPage) setState(() => _scrollPage = page);
+    return page.clamp(1, _pageCount);
+  }
+
+  void _applyScrollPage(int? page) {
+    if (page == null || page == _scrollPage || !mounted) return;
+    setState(() => _scrollPage = page);
+  }
+
+  bool _onScrollForPage(ScrollNotification n) {
+    _applyScrollPage(_pageFromMetrics(n.metrics));
     return false;
+  }
+
+  /// 뷰어 안에서 세로로 스크롤되는 목록을 찾는다(가로 스크롤 바깥 틀은 건너뛴다).
+  ScrollableState? _findVerticalScrollable() {
+    final root = _viewerKey.currentContext;
+    if (root is! Element) return null;
+    ScrollableState? found;
+    void visit(Element e) {
+      if (found != null) return;
+      if (e is StatefulElement) {
+        final st = e.state;
+        if (st is ScrollableState &&
+            axisDirectionToAxis(st.axisDirection) == Axis.vertical) {
+          found = st;
+          return;
+        }
+      }
+      e.visitChildren(visit);
+    }
+
+    root.visitChildren(visit);
+    return found;
+  }
+
+  void _pollPage() {
+    if (!mounted || _reading || _pageCount < 1) return;
+    var sc = _vScroll;
+    if (sc == null || !sc.mounted) {
+      sc = _findVerticalScrollable();
+      _vScroll = sc;
+    }
+    if (sc == null) return;
+    final pos = sc.position;
+    if (!pos.hasPixels || !pos.hasContentDimensions) return;
+    _applyScrollPage(_pageFromMetrics(pos));
   }
 
   Future<void> _enterReading() async {
@@ -400,10 +450,13 @@ class _HwpViewerState extends State<HwpViewer> {
                       onTap: widget.onTap,
                       child: NotificationListener<ScrollNotification>(
                         onNotification: _onScrollForPage,
-                        child: RhwpViewer(
+                        child: KeyedSubtree(
+                          key: _viewerKey,
+                          child: RhwpViewer(
                           document: snapshot.data!,
                           controller: _controller,
                           svgBuilder: hwpSvgBuilder,
+                        ),
                         ),
                       ),
                     ),
