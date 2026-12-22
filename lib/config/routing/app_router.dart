@@ -9,7 +9,6 @@ import 'package:fadocx/features/home/presentation/screens/trash_screen.dart';
 import 'package:fadocx/features/home/presentation/screens/whats_new_screen.dart';
 import 'package:fadocx/features/settings/presentation/screens/settings_screen.dart';
 import 'package:fadocx/features/viewer/presentation/screens/viewer_screen.dart';
-import 'package:fadocx/features/scanner/presentation/screens/scanner_screen.dart';
 import 'package:fadocx/features/onboarding/presentation/screens/onboarding_screen.dart';
 
 final log = Logger();
@@ -23,7 +22,6 @@ class RouteNames {
   static const String trash = '/trash';
   static const String viewer = '/viewer';
   static const String settings = '/settings';
-  static const String scanner = '/scanner';
   static const String whatsNew = '/whats-new';
 }
 
@@ -198,16 +196,7 @@ GoRouter createGoRouter() {
       ),
 
 
-       // Scanner screen
-       GoRoute(
-         path: RouteNames.scanner,
-         name: 'scanner',
-         pageBuilder: (context, state) {
-           log.d('Navigating to scanner');
-           return _fadeTransitionPage(context, state, const ScannerScreen());
-         },
-       ),
-
+ 
        // What's New screen
        GoRoute(
          path: RouteNames.whatsNew,

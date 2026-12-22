@@ -620,21 +620,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                     Expanded(
                       child: _buildActionCard(
                         context,
-                        title: AppLocalizations.of(context)!.homeScanDocument,
-                        description:
-                            AppLocalizations.of(context)!.homeScanDocumentDesc,
-                        icon: Icons.document_scanner,
-                        cardType: 'scan',
-                        onTap: () {
-                          log.i('Navigating to scanner');
-                          context.push(RouteNames.scanner);
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _buildActionCard(
-                        context,
                         title: AppLocalizations.of(context)!.homeImportDocument,
                         description: AppLocalizations.of(context)!
                             .homeImportDocumentDesc,
